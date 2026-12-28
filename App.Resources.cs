@@ -35,10 +35,10 @@ public static class Constants
     // Baldi's Basics Plus Steam installation path (platform-specific)
     public static readonly string BaldiPlusFolderSteamPath = 
         OperatingSystem.IsWindows() ? Path.Combine(Path.GetPathRoot(Environment.SystemDirectory) ?? "C:",
-            "Program Files (86x)", "Steam", "steamapps",
+            "Program Files (x86)", "Steam", "steamapps",
             "common", "Baldi's Basics Plus") :
-        OperatingSystem.IsMacOS() ? Path.Combine(Path.GetPathRoot(Environment.SystemDirectory) ?? "~", "Library",
-            "Application Support", "Steam",
+        OperatingSystem.IsMacOS() ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            "Library", "Application Support", "Steam",
             "steamapps", "common", "Baldi's Basics Plus") :
         OperatingSystem.IsLinux() ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), 
             ".steam", "steam", "steamapps", "common", "Baldi's Basics Plus") :

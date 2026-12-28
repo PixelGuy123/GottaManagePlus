@@ -10,37 +10,61 @@ namespace GottaManagePlus.Services.ModServices;
 
 public sealed class ModUnInstaller(ILogger logger, ProfileManager profileManager, GameEnvironmentController controller)
 {
-    // ---- Private ----
+    // ---- Private -----
     private readonly ILogger _logger = logger;
     private readonly ProfileManager _profileManager = profileManager;
     private readonly GameEnvironmentController _controller = controller;
     private readonly PatcherIndexManager _patcherIndexManager = new(logger, controller);
 
     // ---- Public ----
-    public void DeleteMod(ModManifest manifest, Action<ProfileMetadata>? afterRemovalCallback = null)
+    /// <summary>
+    /// Uninstalls a mod from the current environment and removes it from the active profile.
+    /// </summary>
+    /// <returns><see langword="true"/> if the mod was removed; otherwise <see langword="false"/>.</returns>
+    public bool DeleteMod(ModManifest manifest, Action<ProfileMetadata>? afterRemovalCallback = null)
     {
         // Get the active profile.
         var profile = _profileManager.ActiveProfile;
         if (profile == null)
         {
             _logger.Warning("Active profile is null.");
-            return;
+            return false;
         }
 
-        // Collect all directories to delete.
+        // Collect all directories/files to delete.
         var pluginDir = manifest.GetPluginDirectoryFromManifest(_controller);
-        var assetDirs = manifest.Assets.Select(asset => _controller.SearchAbsolutePath(asset.MovedAsset)).ToArray();
-        List<string> allDirs = [pluginDir, .. assetDirs];
+        var assetDirs = new List<string>();
+        foreach (var asset in manifest.Assets)
+        {
+            try
+            {
+                assetDirs.Add(_controller.SearchAbsolutePath(asset.MovedAsset));
+            }
+            catch (Exception ex)
+            {
+                _logger.Warning(ex, "Skipping unsafe asset path '{Asset}' while uninstalling '{Mod}'.", asset.MovedAsset, manifest.Name);
+            }
+        }
+
+        var patcherDir = _controller.SearchAbsolutePath(Constants.BepInExFolderName, Constants.PatchersFolder);
+        var patcherRelativePaths = manifest.Patchers
+            .Select(p => PatcherIndexManager.GetPatcherInstallRelativePath(p.ToString()))
+            .Where(p => !string.IsNullOrWhiteSpace(p))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
 
         // Create a temporary directory for backup.
         using var tempBackup = _controller.CreateTempSubdirectory(_logger);
+        var backupRoot = tempBackup.DirectoryInfo.FullName;
 
         // === BACKUP PHASE ===
-        // Copy all directories into the temporary location.
-        var backupPaths = new Dictionary<string, string>(); // original path -> backup path
+        // Copy all existing items into the temporary location.
+        var backedUpDirs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase); // original -> backup
+        var backedUpFiles = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var backupCounter = 0;
         try
         {
-            foreach (var dirPath in allDirs)
+            foreach (var dirPath in assetDirs.Append(pluginDir))
             {
                 if (!Directory.Exists(dirPath))
                 {
@@ -48,40 +72,47 @@ public sealed class ModUnInstaller(ILogger logger, ProfileManager profileManager
                     continue;
                 }
 
-                var dirName = Path.GetFileName(dirPath);
-                var backupDir = (string)Path.Combine(tempBackup.DirectoryInfo.FullName, dirName); // Make a backup version from original path
-                Directory.CreateDirectory(backupDir); // Creates directory
-                CopyDirectoryRecursively(dirPath, backupDir); // Copy the stuff from original to the backup
-                backupPaths[dirPath] = backupDir;
+                var backupDir = Path.Combine(backupRoot,
+                    $"{backupCounter++:D3}_{Path.GetFileName(dirPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))}");
+                CopyDirectoryRecursively(dirPath, backupDir);
+                backedUpDirs[dirPath] = backupDir;
                 _logger.Debug("Backed up '{DirPath}' to '{BackupDir}'.", dirPath, backupDir);
+            }
+
+            foreach (var patcherRelative in patcherRelativePaths)
+            {
+                var patcherFullPath = Path.Combine(patcherDir,
+                    patcherRelative.Replace('/', Path.DirectorySeparatorChar));
+                if (!File.Exists(patcherFullPath)) continue;
+
+                var backupFile = Path.Combine(backupRoot,
+                    $"{backupCounter++:D3}_{Path.GetFileName(patcherFullPath)}");
+                File.Copy(patcherFullPath, backupFile, overwrite: true);
+                backedUpFiles[patcherFullPath] = backupFile;
+                _logger.Debug("Backed up patcher '{Patcher}' to '{Backup}'.", patcherFullPath, backupFile);
             }
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "Failed to backup mod files before deletion. Aborting deletion.");
-            return;
+            return false;
         }
 
-        // Remove the manifest from the manager (tentative, will be re-added on failure).
-        profile.ModDataFiles.Remove(manifest);
-
         // === DELETION PHASE ===
-        // Attempt to delete the original directories.
         var deletionSucceeded = false;
         try
         {
             // Handle patcher files using the .index system
-            var patcherDir = _controller.SearchAbsolutePath(Constants.BepInExFolderName, Constants.PatchersFolder);
-            if (Directory.Exists(patcherDir) && manifest.Patchers.Count > 0)
+            if (Directory.Exists(patcherDir) && patcherRelativePaths.Count > 0)
             {
-                foreach (var patcherRelativePath in manifest.Patchers)
+                foreach (var patcherRelative in patcherRelativePaths)
                 {
-                    var patcherFileName = Path.GetFileName(patcherRelativePath);
-                    var patcherFullPath = (string)Path.Combine(patcherDir, patcherFileName);
-                    
-                    // Unregister the patcher - returns true if counter <= 0 (can delete)
-                    var canDelete = _patcherIndexManager.UnregisterPatcher(manifest, patcherFileName);
-                    
+                    var patcherFullPath = Path.Combine(patcherDir,
+                        patcherRelative.Replace('/', Path.DirectorySeparatorChar));
+
+                    // Unregister the patcher - returns true when no mod references it anymore.
+                    var canDelete = _patcherIndexManager.UnregisterPatcher(manifest, patcherRelative);
+
                     if (canDelete && File.Exists(patcherFullPath))
                     {
                         _logger.Information("Deleted patcher file '{patcher}'", patcherFullPath);
@@ -89,23 +120,23 @@ public sealed class ModUnInstaller(ILogger logger, ProfileManager profileManager
                     }
                     else if (!canDelete)
                     {
-                        _logger.Information("Keeping patcher '{patcher}' as it is still used by other mods", patcherFileName);
+                        _logger.Information("Keeping patcher '{patcher}' as it is still used by other mods", patcherRelative);
                     }
                 }
             }
-            
+
             // Delete plugin directory.
             if (Directory.Exists(pluginDir))
             {
-                _logger.Information("Deleted plugin directory '{dir}'.", pluginDir);
                 Directory.Delete(pluginDir, true);
+                _logger.Information("Deleted plugin directory '{dir}'.", pluginDir);
             }
 
             // Delete asset directories.
-            foreach (var assetDir in assetDirs.Where(p => Directory.Exists(p)))
+            foreach (var assetDir in assetDirs.Where(Directory.Exists))
             {
-                _logger.Information("Deleted asset directory '{dir}'.", assetDir);
                 Directory.Delete(assetDir, true);
+                _logger.Information("Deleted asset directory '{dir}'.", assetDir);
             }
 
             deletionSucceeded = true;
@@ -117,13 +148,40 @@ public sealed class ModUnInstaller(ILogger logger, ProfileManager profileManager
         }
 
         // === POST DELETION PHASE ===
-        // If deletion failed, restore from backup and re-add manifest.
         if (!deletionSucceeded)
         {
-            _logger.Information("Deletion didn't succeeded! Restoring directories...");
+            _logger.Information("Deletion didn't succeed! Restoring files/directories and patcher indexes...");
+
+            // Restore patchers and their index registrations first.
             try
             {
-                foreach (var (original, backup) in backupPaths)
+                foreach (var patcherRelative in patcherRelativePaths)
+                {
+                    _patcherIndexManager.RegisterPatcher(manifest, patcherRelative);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.Error(ex, "Failed to restore patcher indexes for '{ManifestName}'.", manifest.Name);
+            }
+
+            foreach (var (original, backup) in backedUpFiles)
+            {
+                try
+                {
+                    var parent = Path.GetDirectoryName(original);
+                    if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+                    File.Copy(backup, original, overwrite: true);
+                }
+                catch (Exception restoreEx)
+                {
+                    _logger.Error(restoreEx, "Failed to restore patcher file '{Original}' from backup.", original);
+                }
+            }
+
+            foreach (var (original, backup) in backedUpDirs)
+            {
+                try
                 {
                     if (!Directory.Exists(backup))
                     {
@@ -131,35 +189,26 @@ public sealed class ModUnInstaller(ILogger logger, ProfileManager profileManager
                         continue;
                     }
 
-                    var dirName = Path.GetDirectoryName(original);
-                    if (string.IsNullOrEmpty(dirName))
-                    {
-                        _logger.Warning("Backup directory '{Backup}' has no directory name. Cannot restore '{Original}'.", backup, original);
-                        continue;
-                    }
-
-                    // Ensure parent directory exists
-                    Directory.CreateDirectory(dirName);
-
-                    // Overwrite the original with the backup
+                    if (Directory.Exists(original)) Directory.Delete(original, true);
+                    var parent = Path.GetDirectoryName(original);
+                    if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
                     CopyDirectoryRecursively(backup, original);
                     _logger.Debug("Restored '{Original}' from backup.", original);
                 }
+                catch (Exception restoreEx)
+                {
+                    _logger.Error(restoreEx, "Failed to restore directory '{Original}' from backup.", original);
+                }
+            }
 
-                // Re-add the manifest to profile data.
-                profile.ModDataFiles.Add(manifest);
-                _logger.Information("Restored mod '{ManifestName}' from backup due to deletion failure.", manifest.Name);
-            }
-            catch (Exception restoreEx)
-            {
-                _logger.Error(restoreEx, "Failed to restore mod '{ManifestName}' from backup. Data may be lost.", manifest.Name);
-                // Do not call callback because mod is not successfully removed.
-                return;
-            }
+            // Profile still contains the manifest since it is only removed on success.
+            return false;
         }
 
-        // If we reach here, deletion succeeded (or restoration was not needed). Invoke callback.
+        // Remove the manifest from the active profile only after everything was deleted.
+        profile.ModDataFiles.Remove(manifest);
         afterRemovalCallback?.Invoke(profile);
+        return true;
     }
 
     // ---- Private Helpers ----
@@ -176,14 +225,14 @@ public sealed class ModUnInstaller(ILogger logger, ProfileManager profileManager
         // Copy files
         foreach (var file in source.GetFiles())
         {
-            var destFile = (string)Path.Combine(dest.FullName, file.Name);
+            var destFile = Path.Combine(dest.FullName, file.Name);
             file.CopyTo(destFile, true);
         }
 
         // Copy subdirectories
         foreach (var subDir in source.GetDirectories())
         {
-            var destSubDir = (string)Path.Combine(dest.FullName, subDir.Name);
+            var destSubDir = Path.Combine(dest.FullName, subDir.Name);
             CopyDirectoryRecursively(subDir.FullName, destSubDir);
         }
     }

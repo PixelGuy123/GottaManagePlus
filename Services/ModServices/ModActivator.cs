@@ -1,4 +1,3 @@
-using GottaManagePlus.Models;
 using GottaManagePlus.Models.ModManagement;
 using GottaManagePlus.Services.GameEnvironmentServices;
 using GottaManagePlus.Utils;
@@ -8,7 +7,7 @@ namespace GottaManagePlus.Services.ModServices;
 
 public sealed class ModActivator(ILogger logger, GameEnvironmentController controller)
 {
-    // ---- Private ----
+    // ---- Private -----
     private readonly ILogger _logger = logger;
     private readonly GameEnvironmentController _controller = controller;
 
@@ -22,24 +21,28 @@ public sealed class ModActivator(ILogger logger, GameEnvironmentController contr
     /// <see langword="true"/> to activate the mod (rename .disabled → .dll);
     /// <see langword="false"/> to deactivate the mod (rename .dll → .disabled).
     /// </param>
-    public void ToggleActivation(ModManifest manifest, bool activate)
+    /// <returns><see langword="true"/> if the operation succeeded; otherwise <see langword="false"/>.</returns>
+    public bool ToggleActivation(ModManifest manifest, bool activate)
     {
         _logger.Information("{Action} mod '{ModName}' (version {Version})",
             activate ? "Activating" : "Deactivating",
             manifest.Name,
             manifest.Version);
 
+        // Track renames to undo them if anything fails midway.
+        var completedRenames = new List<(string Source, string Destination)>();
         try
         {
-            // Rename plugin files
+            // Rename plugin files (preserving relative sub-paths inside the mod folder).
             var pluginDir = manifest.GetPluginDirectoryFromManifest(_controller);
             if (Directory.Exists(pluginDir))
             {
-                foreach (var fullPath in manifest.Plugins
-                             .Select(pluginRelativePath => Path.GetFileName(pluginRelativePath))
-                             .Select(pluginFileName => (string)Path.Combine(pluginDir, pluginFileName)))
+                foreach (var pluginRelativePath in manifest.Plugins)
                 {
-                    RenameDllFile(fullPath, activate);
+                    var relative = pluginRelativePath.ToString().Replace('\\', '/').TrimStart('/');
+                    if (string.IsNullOrWhiteSpace(relative)) continue;
+                    var fullPath = Path.Combine(pluginDir, relative.Replace('/', Path.DirectorySeparatorChar));
+                    RenameDllFile(fullPath, activate, completedRenames);
                 }
             }
             else
@@ -47,16 +50,17 @@ public sealed class ModActivator(ILogger logger, GameEnvironmentController contr
                 _logger.Warning("Plugin directory '{PluginDir}' does not exist. Skipping plugin rename.", pluginDir);
             }
 
-            // Rename patcher files
-            var patcherDir = _controller.SearchAbsolutePath(Constants.BepInExFolderName, 
+            // Rename patcher files.
+            var patcherDir = _controller.SearchAbsolutePath(Constants.BepInExFolderName,
                 Constants.PatchersFolder);
             if (Directory.Exists(patcherDir))
             {
-                foreach (var fullPath in manifest.Patchers
-                             .Select(patcherRelativePath => Path.GetFileName(patcherRelativePath))
-                             .Select(patcherFileName => (string)Path.Combine(patcherDir, patcherFileName)))
+                foreach (var patcherRelativePath in manifest.Patchers)
                 {
-                    RenameDllFile(fullPath, activate);
+                    var relative = PatcherIndexManager.GetPatcherInstallRelativePath(patcherRelativePath.ToString());
+                    if (string.IsNullOrWhiteSpace(relative)) continue;
+                    var fullPath = Path.Combine(patcherDir, relative.Replace('/', Path.DirectorySeparatorChar));
+                    RenameDllFile(fullPath, activate, completedRenames);
                 }
             }
             else
@@ -71,10 +75,28 @@ public sealed class ModActivator(ILogger logger, GameEnvironmentController contr
             manifest.SaveMetadataToDisk(_controller, _logger);
 
             _logger.Information("Successfully {Action} mod '{ModName}'", activate ? "activated" : "deactivated", manifest.Name);
+            return true;
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "Failed to {Action} mod '{ModName}'", activate ? "activate" : "deactivate", manifest.Name);
+
+            // Undo completed renames (best-effort, reverse order).
+            for (var i = completedRenames.Count - 1; i >= 0; i--)
+            {
+                var (source, destination) = completedRenames[i];
+                try
+                {
+                    if (File.Exists(destination))
+                        File.Move(destination, source, overwrite: true);
+                }
+                catch (Exception rollbackEx)
+                {
+                    _logger.Error(rollbackEx, "Failed to undo rename '{Destination}' → '{Source}'.", destination, source);
+                }
+            }
+
+            return false;
         }
     }
 
@@ -86,41 +108,46 @@ public sealed class ModActivator(ILogger logger, GameEnvironmentController contr
     /// <see langword="true"/> to rename a .disabled file back to .dll;
     /// <see langword="false"/> to rename a .dll file to .disabled.
     /// </param>
-    private void RenameDllFile(string fullPath, bool activate)
+    /// <param name="completedRenames">Collects completed (source, destination) renames for rollback.</param>
+    private void RenameDllFile(string fullPath, bool activate,
+        List<(string Source, string Destination)> completedRenames)
     {
-        if (!File.Exists(fullPath))
+        var disabledPath = Path.ChangeExtension(fullPath, Constants.PluginDisabledExtension);
+        var directory = Path.GetDirectoryName(fullPath);
+        if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
+
+        if (activate)
         {
-            var disabledPath = Path.ChangeExtension(fullPath, Constants.PluginDisabledExtension);
-            switch (activate)
+            if (File.Exists(fullPath))
             {
-                case true when File.Exists(disabledPath):
-                    // Activation: .disabled exists, rename to .dll
-                    File.Move(disabledPath, fullPath);
-                    _logger.Information("Renamed '{DisabledPath}' → '{DllPath}'", disabledPath, fullPath);
-                    break;
-                case false when File.Exists(fullPath):
-                    // Deactivation: .dll exists, rename to .disabled
-                    File.Move(fullPath, disabledPath);
-                    _logger.Information("Renamed '{DllPath}' → '{DisabledPath}'", fullPath, disabledPath);
-                    break;
-                default:
-                    // File not found in expected state; nothing to do
-                    _logger.Warning("File '{FullPath}' not found in the expected state for {Action}.",
-                        fullPath, activate ? "activation" : "deactivation");
-                    break;
+                // Already active. Clean up a stale disabled copy if both exist.
+                if (File.Exists(disabledPath)) File.Delete(disabledPath);
+                return;
+            }
+
+            if (File.Exists(disabledPath))
+            {
+                File.Move(disabledPath, fullPath);
+                completedRenames.Add((disabledPath, fullPath));
+                _logger.Information("Renamed '{DisabledPath}' → '{DllPath}'", disabledPath, fullPath);
+            }
+            else
+            {
+                _logger.Warning("File '{FullPath}' not found in the expected state for activation.", fullPath);
             }
         }
         else
         {
-            // The .dll already exists; handle deactivation or ignore activation accordingly
-            if (!activate)
+            if (File.Exists(fullPath))
             {
-                var disabledPath = Path.ChangeExtension(fullPath, Constants.PluginDisabledExtension);
-                File.Move(fullPath, disabledPath);
+                File.Move(fullPath, disabledPath, overwrite: true);
+                completedRenames.Add((fullPath, disabledPath));
                 _logger.Information("Renamed '{DllPath}' → '{DisabledPath}'", fullPath, disabledPath);
             }
             else
-                _logger.Warning("File '{FullPath}' already exists as .dll, no rename needed for activation.", fullPath);
+            {
+                _logger.Warning("File '{FullPath}' not found in the expected state for deactivation.", fullPath);
+            }
         }
     }
 }

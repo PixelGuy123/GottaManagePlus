@@ -5,6 +5,7 @@ using System.Text.Json.Serialization;
 using GottaManagePlus.Models.GameEnvironments;
 using GottaManagePlus.Models.System;
 using GottaManagePlus.Utils.Collections;
+using Tomlyn.Serialization;
 
 // ReSharper disable NonReadonlyMemberInGetHashCode
 
@@ -25,8 +26,8 @@ public class ModManifest
     [JsonRequired] public List<OsPath> Plugins { get; set; } = []; // string here means the LocalPath, they must always be a file and linked to a .dll.
     [JsonRequired] public List<OsPath> Patchers { get; set; } = []; // patcher here means the BepInEx/Patchers.
 
-    [JsonIgnore] public ModMetadata Metadata { get; set; } = new();
-    [JsonIgnore] public bool SupportsCurrentVersion { get; set; }
+    [JsonIgnore, TomlIgnore] public ModMetadata Metadata { get; set; } = new();
+    [JsonIgnore, TomlIgnore] public bool SupportsCurrentVersion { get; set; }
 
     public override int GetHashCode() => HashCode.Combine(Guid, Name, Author);
     public override string ToString() => $"{Name}_{GetStableHash()}";
@@ -41,9 +42,9 @@ public class ModManifest
 public class ModMetadata
 {
     // ---- Internal -----
-    [JsonIgnore]
+    [JsonIgnore, TomlIgnore]
     public string? Path = null;
-    [JsonIgnore]
+    [JsonIgnore, TomlIgnore]
     public string? Thumbnail = null;
     public string? InstallationUrl { get; set; } // Supports Gamebanana and GitHub for now
     public List<string> DependenciesUrls { get; set; } = [];
@@ -55,7 +56,7 @@ public class ModMetadata
     public bool Activated { get; set; } // Whether the mod is active or not.
     
     // ---- Access Getters for UI ----
-    [JsonIgnore] public List<string> StringifiedSupportedPlusVersions =>
+    [JsonIgnore, TomlIgnore] public List<string> StringifiedSupportedPlusVersions =>
     [..SupportedPlusVersions.Select(p => p.ToString())];
 }
 
@@ -69,6 +70,8 @@ public struct DestinedAsset : IEquatable<DestinedAsset>
     /// Combines the asset's final location with the actual file to go there.
     /// If Destination appears to be a directory path (no file extension), returns the directory name.
     /// </summary>
+    [TomlIgnore]
+    [JsonIgnore]
     public OsPath MovedAsset => !string.IsNullOrEmpty(Destination) ? 
             Path.Combine(Destination.Value, 
                 Path.GetFileName(

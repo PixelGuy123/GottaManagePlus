@@ -46,10 +46,13 @@ public static class DirectoryUtils
             if (File.Exists(destDirName))
                 File.Delete(destDirName);
         
-            // If destination directory does not exist, simple move works
+            // If destination directory does not exist, simple move works once its parent exists.
             if (!Directory.Exists(destDirName))
             {
-                directoryInfo.MoveTo(destDirName);
+                var fullDest = Path.GetFullPath(destDirName);
+                var parent = Path.GetDirectoryName(fullDest);
+                if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+                directoryInfo.MoveTo(fullDest);
                 return;
             }
 
@@ -119,8 +122,9 @@ public static class DirectoryUtils
                 if (File.Exists(destSubDirPath))
                     File.Delete(destSubDirPath);
 
-                // Recursively merge the subdirectory
-                subDir.MoveTo(destSubDirPath);
+                // Recursively merge the subdirectory (AtomicallyMoveTo merges when the
+                // destination already exists instead of throwing).
+                subDir.AtomicallyMoveTo(destSubDirPath);
                 logger?.Information("Moved directory '{FileFullName}' to '{DestFilePath}'", subDir.FullName, destSubDirPath);
             }
 

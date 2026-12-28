@@ -82,6 +82,7 @@ public partial class MultiLoadingDialogViewModel : DialogViewModel
     {
         // Snapshot total number of tasks
         _totalCount = LoadingDialogs.Count;
+        _completedCount = 0;
         UpdateMainProgress();
 
         // Build a wrapper task for each LoadingDialogViewModel
@@ -113,14 +114,12 @@ public partial class MultiLoadingDialogViewModel : DialogViewModel
         }
         catch (OperationCanceledException)
         {
-            // Task was canceled, treat as completed
-            await OnTaskCompletedAsync();
+            // Task was canceled, treat as completed (the finally block accounts for it).
         }
         catch (Exception ex)
         {
             // Log the error; the UI can still show the failure via the child VM's Status
             Log.Logger.Error(ex, "Loading task '{Title}' failed", vm.Title);
-            await OnTaskCompletedAsync();
         }
         finally
         {
@@ -155,5 +154,7 @@ public partial class MultiLoadingDialogViewModel : DialogViewModel
         Title = TryGetValue(args, 0, out string? text) ? text : "Loading...";
         Status = TryGetValue(args, 1, out text) ? text : "Loading...";
         LoadingDialogs.Clear();
+        _completedCount = 0;
+        Results = [];
     }
 }

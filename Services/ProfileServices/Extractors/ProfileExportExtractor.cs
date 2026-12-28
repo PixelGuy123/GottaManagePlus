@@ -1,3 +1,4 @@
+using GottaManagePlus.Utils;
 using Serilog;
 using SharpCompress.Archives;
 using SharpCompress.Common;
@@ -12,7 +13,7 @@ public sealed class ProfileExportExtractor(ILogger logger)
     // ---- Private -----
     private readonly ILogger _logger = logger;
     
-    // ---- Public ----
+    // ---- Public -----
     /// <summary>
     /// Extracts all contents from a <c>.gmpProfile</c> file to the specified destination directory.
     /// </summary>
@@ -26,22 +27,31 @@ public sealed class ProfileExportExtractor(ILogger logger)
             _logger.Warning("Exported profile path is invalid or file does not exist: {path}", exportedProfilePath);
             return false;
         }
-        
+
+        if (string.IsNullOrWhiteSpace(destinationPath))
+        {
+            _logger.Warning("Destination path for exported profile is empty.");
+            return false;
+        }
+
         try
         {
             // Ensure the target directory exists prior to extraction.
             Directory.CreateDirectory(destinationPath);
+            var fullDestination = Path.GetFullPath(destinationPath);
 
             // Open the archive. ArchiveFactory automatically detects the compression format.
             using var archive = ArchiveFactory.OpenArchive(exportedProfilePath);
-            
-            foreach (var entry in archive.Entries)
+            var entries = archive.Entries.Where(e => !e.IsDirectory && !string.IsNullOrWhiteSpace(e.Key)).ToList();
+
+            // Validate every entry BEFORE writing anything so a malicious archive can't
+            // partially extract before failing.
+            foreach (var entry in entries)
+                ArchiveSafetyUtils.GetSafeEntryPath(fullDestination, entry.Key!);
+
+            foreach (var entry in entries)
             {
-                // Skip directory entries; file extraction handles folder structure automatically.
-                if (entry.IsDirectory) continue;
-                
-                // Attempt to write and overwrite
-                entry.WriteToDirectory(destinationPath, new ExtractionOptions
+                entry.WriteToDirectory(fullDestination, new ExtractionOptions
                 {
                     ExtractFullPath = true,
                     Overwrite = true

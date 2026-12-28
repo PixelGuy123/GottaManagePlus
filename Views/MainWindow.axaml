@@ -231,6 +231,14 @@
                                     Command="{Binding GoToSettings}">
                                     <TextBlock Text="Settings"/>
                                 </Button>
+                                <!-- Play -->
+                                <Button
+                                    IsVisible="{CompiledBinding ExecutablePathSet}"
+                                    IsEnabled="{CompiledBinding !#DialogBorder.IsVisible}"
+                                    Classes="SideMenu-Btn"
+                                    Command="{Binding PlayGame}">
+                                    <TextBlock Text="Play"/>
+                                </Button>
                             </StackPanel>
                             
                             <!-- App Info -->

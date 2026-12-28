@@ -1,4 +1,3 @@
-using GottaManagePlus.Models;
 using GottaManagePlus.Models.ModManagement;
 using GottaManagePlus.Services.GameEnvironmentServices;
 using GottaManagePlus.Utils;
@@ -10,6 +9,10 @@ namespace GottaManagePlus.Services.ModServices;
 /// Manages the .index system for patchers in the BepInEx/patchers folder.
 /// This allows multiple mods to share the same patcher file without conflicts.
 /// </summary>
+/// <remarks>
+/// Each index file (one per manifest + patcher relative path) stores the normalized
+/// relative patcher path. A patcher is still in use while any index file references it.
+/// </remarks>
 public sealed class PatcherIndexManager(ILogger logger, GameEnvironmentController controller)
 {
     private readonly ILogger _logger = logger;
@@ -31,145 +34,135 @@ public sealed class PatcherIndexManager(ILogger logger, GameEnvironmentControlle
     }
 
     /// <summary>
+    /// Normalizes a patcher relative path to a forward-slash, path relative to the patchers folder.
+    /// </summary>
+    public static string NormalizePatcherPath(string patcherRelativePath) =>
+        patcherRelativePath.Replace('\\', '/').TrimStart('/');
+
+    /// <summary>
+    /// Converts a patcher path as written in a manifest (relative to the mod root, e.g.
+    /// <c>BepInEx/patchers/MyPatcher.dll</c>) into a path relative to the <c>BepInEx/patchers</c> folder.
+    /// Manifest entries that are already relative to the patchers folder are left unchanged.
+    /// </summary>
+    public static string GetPatcherInstallRelativePath(string manifestPatcherPath)
+    {
+        var normalized = NormalizePatcherPath(manifestPatcherPath);
+        const string patchersPrefix = Constants.BepInExFolderName + "/" + Constants.PatchersFolder + "/";
+        if (normalized.StartsWith(patchersPrefix, StringComparison.OrdinalIgnoreCase))
+            normalized = normalized[patchersPrefix.Length..];
+        return NormalizePatcherPath(normalized);
+    }
+
+    private static string ToFileSafe(string value)
+    {
+        var invalid = Path.GetInvalidFileNameChars();
+        var chars = value.Select(c => c == '/' || c == '\\' || invalid.Contains(c) ? '_' : c).ToArray();
+        return new string(chars);
+    }
+
+    /// <summary>
     /// Generates a unique index file name for a patcher based on the manifest.
     /// </summary>
     /// <param name="manifest">The mod manifest.</param>
-    /// <param name="patcherFileName">The original patcher file name.</param>
-    /// <returns>The index file name (e.g., "MyMod_MyPatcher.dll.txt").</returns>
-    public string GetIndexFileName(ModManifest manifest, string patcherFileName)
+    /// <param name="patcherRelativePath">The relative patcher path (e.g. "Sub/MyPatcher.dll").</param>
+    /// <returns>The index file name (e.g., "MyMod_abcd1234_Sub_MyPatcher.dll.txt").</returns>
+    public string GetIndexFileName(ModManifest manifest, string patcherRelativePath)
     {
         var safeManifestName = PathUtils.TurnFileNameLegal(manifest.ToString());
-        return $"{safeManifestName}_{patcherFileName}.txt";
+        var safePatcherName = ToFileSafe(NormalizePatcherPath(patcherRelativePath));
+        return $"{safeManifestName}_{safePatcherName}.txt";
     }
 
     /// <summary>
-    /// Registers a patcher by incrementing its counter in the .index folder.
-    /// If the counter file doesn't exist, it starts at 1.
+    /// Registers a patcher for the manifest. Registration is idempotent per manifest/patcher.
     /// </summary>
     /// <param name="manifest">The mod manifest requesting the patcher.</param>
-    /// <param name="patcherFileName">The name of the patcher file.</param>
-    /// <returns>The actual patcher file name to use in the Patchers folder.</returns>
-    public string RegisterPatcher(ModManifest manifest, string patcherFileName)
+    /// <param name="patcherRelativePath">The relative path of the patcher file inside the patchers folder.</param>
+    /// <returns>The normalized relative patcher path.</returns>
+    public string RegisterPatcher(ModManifest manifest, string patcherRelativePath)
     {
         EnsureIndexFolderExists();
-        
-        var indexFilePath = (string)Path.Combine(GetIndexFolderPath(), GetIndexFileName(manifest, patcherFileName));
-        var actualPatcherFileName = patcherFileName; // The actual file name in Patchers folder
-        
-        // Check if the index file already exists
-        if (File.Exists(indexFilePath))
-        {
-            // Read current count
-            var content = File.ReadAllText(indexFilePath);
-            if (int.TryParse(content, out var count))
-            {
-                // Increment counter
-                count++;
-                File.WriteAllText(indexFilePath, count.ToString());
-                _logger.Debug("Incremented patcher counter for '{Patcher}' to {Count}", patcherFileName, count);
-            }
-            else
-            {
-                // Invalid content, reset to 1
-                File.WriteAllText(indexFilePath, "1");
-                _logger.Warning("Invalid counter value for '{Patcher}', resetting to 1", patcherFileName);
-            }
-        }
-        else
-        {
-            // Create new counter file with value 1
-            File.WriteAllText(indexFilePath, "1");
-            _logger.Debug("Created new patcher index for '{Patcher}' with count 1", patcherFileName);
-        }
 
-        return actualPatcherFileName;
+        var normalized = GetPatcherInstallRelativePath(patcherRelativePath);
+        var indexFilePath = Path.Combine(GetIndexFolderPath(), GetIndexFileName(manifest, normalized));
+        File.WriteAllText(indexFilePath, normalized);
+        _logger.Debug("Registered patcher '{Patcher}' for manifest '{Manifest}'", normalized, manifest);
+        return normalized;
     }
 
     /// <summary>
-    /// Unregisters a patcher by decrementing its counter in the .index folder.
-    /// If the counter reaches 0 or below, the patcher file can be deleted.
+    /// Unregisters a patcher for the manifest.
     /// </summary>
     /// <param name="manifest">The mod manifest releasing the patcher.</param>
-    /// <param name="patcherFileName">The name of the patcher file.</param>
+    /// <param name="patcherRelativePath">The relative path of the patcher file.</param>
     /// <returns>
-    /// <see langword="true"/> if the counter reached 0 or below (patcher can be deleted);
+    /// <see langword="true"/> if no mod uses the patcher anymore (the file can be deleted);
     /// <see langword="false"/> if other mods still use this patcher.
     /// </returns>
-    public bool UnregisterPatcher(ModManifest manifest, string patcherFileName)
+    public bool UnregisterPatcher(ModManifest manifest, string patcherRelativePath)
     {
-        var indexFilePath = (string)Path.Combine(GetIndexFolderPath(), GetIndexFileName(manifest, patcherFileName));
-        
-        if (!File.Exists(indexFilePath))
+        var normalized = GetPatcherInstallRelativePath(patcherRelativePath);
+        var indexFilePath = Path.Combine(GetIndexFolderPath(), GetIndexFileName(manifest, normalized));
+
+        try
         {
-            _logger.Warning("Index file for '{Patcher}' does not exist, nothing to unregister", patcherFileName);
-            return true; // No index means we can delete
+            if (File.Exists(indexFilePath))
+                File.Delete(indexFilePath);
+            else
+                _logger.Warning("Index file for '{Patcher}' does not exist, nothing to unregister", normalized);
+        }
+        catch (Exception e)
+        {
+            _logger.Error(e, "Failed to unregister patcher index file '{Path}'.", indexFilePath);
         }
 
-        // Read current count
-        var content = File.ReadAllText(indexFilePath);
-        if (!int.TryParse(content, out var count))
-        {
-            _logger.Warning("Invalid counter value for '{Patcher}', deleting index file", patcherFileName);
-            File.Delete(indexFilePath);
-            return true;
-        }
-
-        // Decrement counter
-        count--;
-        
-        if (count <= 0)
-        {
-            // Remove the index file
-            File.Delete(indexFilePath);
-            _logger.Information("Patcher '{Patcher}' counter reached {Count}, can be deleted", patcherFileName, count);
-            return true; // Can delete the patcher file
-        }
-        else
-        {
-            // Update counter
-            File.WriteAllText(indexFilePath, count.ToString());
-            _logger.Debug("Decremented patcher counter for '{Patcher}' to {Count}", patcherFileName, count);
-            return false; // Keep the patcher file
-        }
+        var remaining = GetPatcherUsageCount(normalized);
+        _logger.Information("Patcher '{Patcher}' usage after unregister: {Count}", normalized, remaining);
+        return remaining == 0;
     }
 
     /// <summary>
     /// Checks if a patcher is currently in use by any mod.
     /// </summary>
-    /// <param name="patcherFileName">The name of the patcher file.</param>
+    /// <param name="patcherRelativePath">The relative path of the patcher file.</param>
     /// <returns><see langword="true"/> if the patcher is in use; otherwise, <see langword="false"/>.</returns>
-    public bool IsPatcherInUse(string patcherFileName)
-    {
-        var indexFolder = GetIndexFolderPath();
-        if (!Directory.Exists(indexFolder))
-            return false;
-
-        // Check if any index file references this patcher
-        var searchPattern = $"*_{patcherFileName}.txt";
-        return Directory.EnumerateFiles(indexFolder, searchPattern).Any();
-    }
+    public bool IsPatcherInUse(string patcherRelativePath) =>
+        GetPatcherUsageCount(patcherRelativePath) > 0;
 
     /// <summary>
-    /// Gets the total count of mods using a specific patcher.
+    /// Gets the total number of index entries using a specific patcher.
     /// </summary>
-    /// <param name="patcherFileName">The name of the patcher file.</param>
+    /// <param name="patcherRelativePath">The relative path of the patcher file.</param>
     /// <returns>The number of mods using this patcher, or 0 if not found.</returns>
-    public int GetPatcherUsageCount(string patcherFileName)
+    public int GetPatcherUsageCount(string patcherRelativePath)
     {
         var indexFolder = GetIndexFolderPath();
         if (!Directory.Exists(indexFolder))
             return 0;
 
-        // Find all index files for this patcher (from different mods)
-        var searchPattern = $"*_{patcherFileName}.txt";
+        var normalized = GetPatcherInstallRelativePath(patcherRelativePath);
+        var legacySuffix = $"_{ToFileSafe(normalized)}.txt";
         var totalCount = 0;
 
-        foreach (var indexFile in Directory.EnumerateFiles(indexFolder, searchPattern))
+        foreach (var indexFile in Directory.EnumerateFiles(indexFolder, "*.txt"))
         {
-            var content = File.ReadAllText(indexFile);
-            if (int.TryParse(content, out var count))
+            try
             {
-                totalCount += count;
+                var content = File.ReadAllText(indexFile).Trim();
+                if (string.Equals(NormalizePatcherPath(content), normalized, StringComparison.OrdinalIgnoreCase))
+                {
+                    totalCount++;
+                }
+                else if (int.TryParse(content, out var legacyCount) && legacyCount > 0 &&
+                         Path.GetFileName(indexFile).EndsWith(legacySuffix, StringComparison.OrdinalIgnoreCase))
+                {
+                    // Legacy counter format (pre-relative-path index files).
+                    totalCount += legacyCount;
+                }
+            }
+            catch (Exception e)
+            {
+                _logger.Warning(e, "Failed to read patcher index file '{Path}'.", indexFile);
             }
         }
 

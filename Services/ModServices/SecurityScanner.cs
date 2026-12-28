@@ -32,22 +32,28 @@ public sealed class SecurityScanner(ILogger logger)
     {
         _logger.Information("Starting security scan on '{modRootPath}'", modRootPath);
         // Get a flatted out array of every asset to be scanned
-        var allAssets = manifest.GetAllResources(controller, modRootPath);
+        var rootFullPath = Path.GetFullPath(modRootPath);
+        var allAssets = manifest.GetAllResources(controller, rootFullPath);
         var safeForLoading = true;
         var numOfTasks = 0;
 
         // Go through each asset and scan them
         foreach (var (assetType, resource) in allAssets)
         {
-            if (!controller.IsPathSafetyValid(resource.LocalPath) ||
-                (!string.IsNullOrEmpty(resource.Destination) &&
-                 !controller.IsPathSafetyValid(resource.Destination!.Value)))
+            var localFullPath = SafeGetFullPath(resource.LocalPath);
+            var isLocalInsideModRoot = localFullPath != null && IsInsideDirectory(rootFullPath, localFullPath);
+            var isDestinationSafe = string.IsNullOrEmpty(resource.Destination) ||
+                                    controller.IsPathSafetyValid(resource.Destination!.Value);
+
+            if (!isLocalInsideModRoot || !controller.IsPathSafetyValid(resource.LocalPath) || !isDestinationSafe)
             {
                 _logger.Warning(
                     "SAFETY WARNING: The path {0} attempts to access outside boundaries from the environment.",
                     resource.ToString());
                 result.SecurityIssues.Add($"SAFETY WARNING: The path {resource.ToString()} attempts to access outside boundaries from the environment.");
                 safeForLoading = false;
+                numOfTasks++;
+                continue;
             }
 
             var resourcePath = resource.LocalPath;
@@ -93,8 +99,32 @@ public sealed class SecurityScanner(ILogger logger)
 
         void WarnSecurityIssue(string resource)
         {
+            safeForLoading = false;
             result.SecurityIssues.Add($"'{resource}' was detected as an executable!");
             _logger.Warning("'{resource}' was detected as an executable!", resource);
+        }
+
+        static string? SafeGetFullPath(string? path)
+        {
+            try
+            {
+                return string.IsNullOrWhiteSpace(path) ? null : Path.GetFullPath(path);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        static bool IsInsideDirectory(string baseDirectory, string candidate)
+        {
+            var baseFull = Path.GetFullPath(baseDirectory)
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var comparison = OperatingSystem.IsWindows()
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+            return candidate.Equals(baseFull, comparison) ||
+                   candidate.StartsWith(baseFull + Path.DirectorySeparatorChar, comparison);
         }
 
         // True if yes; False if no

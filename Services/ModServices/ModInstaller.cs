@@ -1,7 +1,6 @@
 using GottaManagePlus.Models;
 using GottaManagePlus.Models.ModManagement;
 using GottaManagePlus.Models.System;
-using GottaManagePlus.Models.UI;
 using GottaManagePlus.Services.GameEnvironmentServices;
 using GottaManagePlus.Services.ProfileServices;
 using Serilog;
@@ -46,45 +45,78 @@ public sealed class ModInstaller(
         CancellationToken cancellationToken = default)
     {
         // Log initiation
-        _logger.Information("Initiating installation of {modName}...", 
+        _logger.Information("Initiating installation of {modName}...",
             Path.GetFileNameWithoutExtension(archivePath));
-        
-        // Create a temporary dir
-        TemporaryDirectoryInfo? temporaryDirectory = null;
+
         var results = new ModInstallationResult();
+        TemporaryDirectoryInfo? temporaryDirectory = null;
         try
         {
-            // 2. First, we need to physically extract the archive to somewhere, so that
-            // file manipulation can be performed.
-            temporaryDirectory = await _modArchiveExtractor.ExtractToTempAsync(archivePath, _controller, cancellationToken);
-            if (temporaryDirectory == null)
-                throw new NullReferenceException("TemporaryDirectory is null.");
-            
-            var tempDirPath = temporaryDirectory.DirectoryInfo.FullName;
-
-            cancellationToken.ThrowIfCancellationRequested(); // Between each step, a cancellation token check is done.
-            
-            // It wasn't a success, so return earlier
-            if (string.IsNullOrEmpty(tempDirPath))
+            // 0. Installation requires an active game environment and profile.
+            if (_controller.CurrentEnvironment == null)
             {
-                _logger.Warning("Directory is empty! Failed to generate a directory for the archive.");
+                results.FailureReason = "No valid game environment is set.";
+                _logger.Warning("Cannot install mod: no game environment.");
                 return results;
             }
 
+            var currentProfile = _profileManager.ActiveProfile;
+            if (currentProfile == null)
+            {
+                results.FailureReason = "No active profile is selected.";
+                _logger.Warning("Cannot install mod: no active profile.");
+                return results;
+            }
+
+            if (!File.Exists(archivePath))
+            {
+                results.FailureReason = "The mod archive does not exist.";
+                _logger.Warning("Mod archive does not exist: '{Path}'", archivePath);
+                return results;
+            }
+
+            // 2. First, we need to physically extract the archive to somewhere, so that
+            // file manipulation can be performed.
+            progress?.Report(new ProgressReport("Installing Mod", "Extracting archive..."));
+            temporaryDirectory = await _modArchiveExtractor.ExtractToTempAsync(archivePath, _controller, cancellationToken);
+            if (temporaryDirectory == null)
+            {
+                results.FailureReason = "Failed to extract the mod archive (invalid or corrupted archive, or unsafe paths).";
+                _logger.Warning("Failed to extract mod archive.");
+                return results;
+            }
+
+            var tempDirPath = temporaryDirectory.DirectoryInfo.FullName;
+            cancellationToken.ThrowIfCancellationRequested();
+
             // 3. Then, we ought to generate a manifest representation of the mod to understand its structure.
+            progress?.Report(new ProgressReport("Installing Mod", "Analyzing mod..."));
             var manifest =
                 await _manifestLoader.LoadMetadataAsync(tempDirPath, progress, cancellationToken);
 
             if (manifest == null)
             {
+                results.FailureReason = "The archive does not contain a valid GMP mod manifest or a recognized BepInEx/content mod layout.";
                 _logger.Warning("Manifest is null!");
                 return results;
             }
-            
-            cancellationToken.ThrowIfCancellationRequested(); // Between each step, a cancellation token check is done
-            
+
+            // Reject duplicates (same GUID or same generated plugin name hash).
+            var duplicate = currentProfile.ModDataFiles.FirstOrDefault(m =>
+                string.Equals(m.Guid, manifest.Guid, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(m.ToString(), manifest.ToString(), StringComparison.OrdinalIgnoreCase));
+            if (duplicate != null)
+            {
+                results.FailureReason = $"A mod with the same identity is already installed ('{duplicate.Name}').";
+                _logger.Warning("Duplicate mod installation rejected: {Name}", manifest.Name);
+                return results;
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+
             // 4. After the manifest is scanned, we can start by checking the plugins and assets:
             // do they contain any suspicious files?
+            progress?.Report(new ProgressReport("Installing Mod", "Scanning for security issues..."));
             var isSafeToLoad = await _securityScanner.ScanAsync(tempDirPath, _controller, results, progress, manifest, cancellationToken);
 
             // If the manifest is unsafe, check settings to see if we should forcefully cancel
@@ -94,37 +126,54 @@ public sealed class ModInstaller(
                 if (_settingsService.CurrentSettings.CancelOnSecurityIssues)
                 {
                     _logger.Warning("The manifest is unsafe and CancelOnSecurityIssues is enabled! Canceling installation...");
+                    results.Cancelled = true;
+                    results.FailureReason = "Installation cancelled because the mod triggered security warnings.";
                     return results;
                 }
-                
+
                 // Otherwise, log the warning but continue
                 _logger.Warning("The manifest has security issues, but installation will continue.");
             }
 
             // 5. After scanning, after getting manifest, we have everything ready;
             // now, move the files (exposed by the manifest) to the right places.
+            progress?.Report(new ProgressReport("Installing Mod", "Installing files..."));
             var resourceInstallationResult = _resourceInstaller.InstallResources(tempDirPath, manifest);
 
             if (resourceInstallationResult.IsFailure)
             {
-                _logger.Warning("Failed to install all resources from archive!");
+                results.FailureReason = $"Failed to install mod files: {resourceInstallationResult.Error}";
+                _logger.Warning("Failed to install all resources from archive: {Error}", resourceInstallationResult.Error);
                 return results;
             }
-            
-            // 6. Register the mod to the available profile.
-            var currentProfile = _profileManager.ActiveProfile;
-            currentProfile?.ModDataFiles.Add(manifest);
+
+            // 6. Register the mod to the active profile.
+            currentProfile.ModDataFiles.Add(manifest);
 
             results.Metadata = manifest;
             results.Success = true;
+
+            // Persist the profile so the newly installed mod survives restarts/restores.
+            try
+            {
+                await _profileManager.SaveActiveProfile(progress);
+            }
+            catch (Exception saveEx)
+            {
+                _logger.Warning(saveEx, "Mod installed, but failed to save active profile after installation.");
+            }
+
             _logger.Information("Installation done with success!");
         }
         catch (OperationCanceledException)
         {
+            results.Cancelled = true;
+            results.FailureReason = "Installation was cancelled.";
             _logger.Warning("Mod installation canceled!");
         }
         catch (Exception e)
         {
+            results.FailureReason = e.Message;
             _logger.Error(e, "Unknown error broke the installation!");
         }
         finally // On the end, always delete the temporary directory
@@ -138,7 +187,7 @@ public sealed class ModInstaller(
                 // suppression
             }
         }
-        
+
         return results;
     }
 }

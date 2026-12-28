@@ -53,6 +53,10 @@ public partial class App
         
         // Application Service
         collection.AddSingleton<ApplicationManager>();
+
+        // BepInEx / Launching Services
+        collection.AddSingleton<BepInExInstaller>();
+        collection.AddSingleton<GameLaunchService>();
         
         // Logging Setup
         Log.Logger = new LoggerConfiguration()
@@ -85,6 +89,13 @@ public partial class App
         });
         
         collection.AddScoped<GamebananaApiService>();
+
+        // BepInEx download client
+        collection.AddHttpClient(BepInExInstaller.ClientName, client =>
+        {
+            client.DefaultRequestHeaders.UserAgent.ParseAdd("GottaManagePlus/1.0");
+            client.Timeout = TimeSpan.FromMinutes(10);
+        });
         
         // Game Environment Management
         collection.AddScoped<IGameEnvironmentSnapshotWriter, GameEnvironmentSnapshotWriter>();

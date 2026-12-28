@@ -4,6 +4,8 @@ using GottaManagePlus.Services.GameEnvironmentServices;
 using GottaManagePlus.Utils;
 using Serilog;
 using SharpCompress.Archives;
+using SharpCompress.Common;
+using ProgressReport = GottaManagePlus.Models.ProgressReport;
 
 namespace GottaManagePlus.Services.ProfileServices.Extractors;
 
@@ -18,20 +20,22 @@ public sealed class ProfileZipExtractor(ILogger logger)
     /// Extracts a profile to its designated path. Usually used to extract profile's content back to the game's folder.
     /// </summary>
     /// <param name="metadata">The metadata to be used in the process.</param>
-    /// <param name="profilePath"></param>
-    /// <param name="extractToPath"></param>
+    /// <param name="profilePath">The folder containing the profile's zip and metadata.</param>
+    /// <param name="extractToPath">The game root folder where the profile will be applied.</param>
     /// <param name="controller">The environment controller for path resolution.</param>
     /// <param name="progress">The progress to be reported</param>
     /// <param name="cancellationToken">Cancellation token to cancel the operation.</param>
-    /// <returns></returns>
-    /// <exception cref="ArgumentException"></exception>
-    public async Task<bool> ExtractProfile(ProfileMetadata metadata, string profilePath, string extractToPath, GameEnvironmentController controller, IProgress<ProgressReport>? progress, CancellationToken cancellationToken = default)
+    /// <param name="previousProfile">The previously active profile (used to remove its assets).</param>
+    /// <returns><see langword="true"/> on success; otherwise <see langword="false"/>.</returns>
+    public async Task<bool> ExtractProfile(ProfileMetadata metadata, string profilePath, string extractToPath,
+        GameEnvironmentController controller, IProgress<ProgressReport>? progress,
+        CancellationToken cancellationToken = default, ProfileMetadata? previousProfile = null)
     {
-        _logger.Information("Starting profile extraction for '{ProfileName}' from '{ProfilePath}' to '{ExtractToPath}'", metadata.Name, profilePath, extractToPath);
+        _logger.Information("Starting profile extraction for '{ProfileName}' from '{ProfilePath}' to '{ExtractToPath}'",
+            metadata.Name, profilePath, extractToPath);
 
-        if (!File.GetAttributes(profilePath).HasFlag(FileAttributes.Directory))
-            throw new ArgumentException("Given profile path is not a directory.");
-        _logger.Information("Profile path is a directory: {ProfilePath}", profilePath);
+        if (!Directory.Exists(profilePath))
+            throw new ArgumentException("Given profile path is not a directory.", nameof(profilePath));
 
         var zipFile = new FileInfo(controller.SearchAbsolutePath(
             profilePath, $"{metadata.Name}{Constants.ProfileDefaultExtension}"));
@@ -41,114 +45,137 @@ public sealed class ProfileZipExtractor(ILogger logger)
             _logger.Warning("Zip file does not exist: {ZipFilePath}", zipFile.FullName);
             return false;
         }
-        
-        using var backupDir = controller.CreateTempSubdirectory(_logger);
-        var invalidBackupDir = Path.Combine(backupDir.DirectoryInfo.FullName, "InvalidModsBackup");
-        Directory.CreateDirectory(invalidBackupDir);
-        _logger.Information("Created backup directory: {BackupDir}", backupDir.DirectoryInfo.FullName);
 
-        // ---------- Store info about every backed‑up item ----------
-        var backedUpItems = new List<(string OriginalPath, string BackupPath, bool IsDirectory)>();
+        // All locations managed by profiles. They are backed up and replaced on a successful
+        // switch, and restored if anything goes wrong.
+        var managedPaths = new List<string>();
+        void AddManaged(string path)
+        {
+            if (!managedPaths.Contains(path, StringComparer.OrdinalIgnoreCase))
+                managedPaths.Add(path);
+        }
+
+        AddManaged(controller.SearchAbsolutePath(Constants.BepInExFolderName, Constants.PluginsFolder));
+        AddManaged(controller.SearchAbsolutePath(Constants.BepInExFolderName, Constants.ConfigFolder));
+        AddManaged(controller.SearchAbsolutePath(Constants.BepInExFolderName, Constants.PatchersFolder));
+
+        foreach (var profile in new[] { previousProfile, metadata })
+        {
+            if (profile == null) continue;
+            foreach (var mod in profile.ModDataFiles)
+            {
+                foreach (var asset in mod.Assets)
+                {
+                    try
+                    {
+                        AddManaged(controller.SearchAbsolutePath(asset.MovedAsset));
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.Warning(ex, "Skipping unsafe asset path '{Asset}' while switching profiles.", asset.MovedAsset);
+                    }
+                }
+            }
+        }
+
+        using var backupDir = controller.CreateTempSubdirectory(_logger);
+        var backupRoot = backupDir.DirectoryInfo.FullName;
+        var backedUpItems = new Dictionary<string, (string BackupPath, bool IsDirectory)>(StringComparer.OrdinalIgnoreCase);
 
         try
         {
             using var temporaryDirectory = controller.CreateTempSubdirectory(_logger);
-            _logger.Information("Created temporary directory: {TempDir}", temporaryDirectory.DirectoryInfo.FullName);
+            var tempRoot = temporaryDirectory.DirectoryInfo.FullName;
+            _logger.Information("Created temporary directory: {TempDir}", tempRoot);
 
-            // Extract the zip content into the temporary directory.
-            await using var file = zipFile.OpenRead();
-            using var reader = ArchiveFactory.OpenArchive(file);
-
-            var entryCount = reader.Entries.Count();
-            var entriesSeen = 0;
-            _logger.Information("Starting extraction of {EntryCount} entries from zip to temp dir", entryCount);
-
-            foreach (var archiveEntry in reader.Entries)
+            // Extract the zip content into the temporary directory (validating every entry).
+            await using (var file = zipFile.OpenRead())
+            using (var archive = ArchiveFactory.OpenArchive(file))
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                progress?.Report(
-                    new ProgressReport(entriesSeen, entryCount,
+                var entries = archive.Entries.ToList();
+                var entriesSeen = 0;
+                _logger.Information("Starting extraction of {EntryCount} entries from zip to temp dir", entries.Count);
+
+                foreach (var archiveEntry in entries)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    progress?.Report(new ProgressReport(entriesSeen, entries.Count,
                         "Extracting", $"'{Path.GetFileName(archiveEntry.Key)}'..."));
-                _logger.Information("Extracting '{ArchiveEntryKey}' to '{Combine}'", archiveEntry.Key, (string)Path.Combine(temporaryDirectory.DirectoryInfo.FullName, archiveEntry.Key!));
-                await archiveEntry.WriteToDirectoryAsync(temporaryDirectory.DirectoryInfo.FullName, cancellationToken: cancellationToken);
-                entriesSeen++;
+
+                    if (string.IsNullOrWhiteSpace(archiveEntry.Key) || archiveEntry.Key == ".")
+                    {
+                        entriesSeen++;
+                        continue;
+                    }
+
+                    // Validate against path traversal before letting SharpCompress write it.
+                    _ = ArchiveSafetyUtils.GetSafeEntryPath(tempRoot, archiveEntry.Key!);
+
+                    await archiveEntry.WriteToDirectoryAsync(tempRoot, new ExtractionOptions
+                    {
+                        ExtractFullPath = true,
+                        Overwrite = true
+                    }, cancellationToken);
+                    entriesSeen++;
+                }
             }
             _logger.Information("Extraction to temp dir completed");
 
-            // ----- Backup known directories (Plugins, Config, Patchers) -----
-            _logger.Information("Starting backup and delete of known directories");
-            BackupItem(controller.SearchAbsolutePath(Constants.BepInExFolderName, Constants.PluginsFolder), backupDir.DirectoryInfo.FullName);
-            BackupItem(controller.SearchAbsolutePath(Constants.BepInExFolderName, Constants.ConfigFolder), backupDir.DirectoryInfo.FullName);
-            BackupItem(controller.SearchAbsolutePath(Constants.BepInExFolderName, Constants.PatchersFolder), backupDir.DirectoryInfo.FullName);
-
-            // ----- Backup asset directories/files -----
-            _logger.Information("Starting backup of asset directories");
-            foreach (var asset in metadata.ModDataFiles.SelectMany(mod => mod.Assets))
+            // ----- Backup managed directories/files (moves them out of the game folder) -----
+            foreach (var managedPath in managedPaths)
             {
-                BackupItem(controller.SearchAbsolutePath(asset.MovedAsset), backupDir.DirectoryInfo.FullName);
                 cancellationToken.ThrowIfCancellationRequested();
-                _logger.Information("Backing up asset: {Asset}", asset.MovedAsset);
+                BackupItem(managedPath);
             }
 
             // ----- Move the extracted profile content into the game folder -----
-            var directories = temporaryDirectory.DirectoryInfo.GetDirectories("*", SearchOption.TopDirectoryOnly);
-            _logger.Information("Starting to move {DirCount} directories from temp to extract path", directories.Length);
+            var tempInfo = new DirectoryInfo(tempRoot);
+            var topDirectories = tempInfo.GetDirectories("*", SearchOption.TopDirectoryOnly)
+                .Where(d => !d.Name.Equals(Constants.App_RootFolder, StringComparison.OrdinalIgnoreCase))
+                .ToArray();
+            var topFiles = tempInfo.GetFiles("*", SearchOption.TopDirectoryOnly);
 
-            for (var i = 0; i < directories.Length; i++)
+            var moveTotal = topDirectories.Length + topFiles.Length;
+            var moveDone = 0;
+            foreach (var entry in topDirectories)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var entry = directories[i];
-                progress?.Report(new ProgressReport(i, directories.Length,
-                    "Extracting", $"Moving '{entry.Name}'."));
-
-                var destinationPath = (string)Path.Combine(extractToPath, entry.Name);
-                _logger.Information("Moving '{EntryFullName}' to '{ExtractToPath}'", entry.FullName, destinationPath);
+                progress?.Report(new ProgressReport(++moveDone, moveTotal, "Extracting", $"Moving '{entry.Name}'."));
+                var destinationPath = Path.Combine(extractToPath, entry.Name);
+                _logger.Information("Moving '{EntryFullName}' to '{DestinationPath}'", entry.FullName, destinationPath);
                 entry.AtomicallyMoveTo(destinationPath);
+            }
+
+            foreach (var fileEntry in topFiles)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                progress?.Report(new ProgressReport(++moveDone, moveTotal, "Extracting", $"Moving '{fileEntry.Name}'."));
+                var destinationPath = Path.Combine(extractToPath, fileEntry.Name);
+                if (Directory.Exists(destinationPath))
+                    Directory.Delete(destinationPath, true);
+                File.Move(fileEntry.FullName, destinationPath, overwrite: true);
             }
             _logger.Information("Moving completed");
 
-            // ----- Restore any backed‑up item that was NOT replaced by the profile -----
-            _logger.Information("Checking for missing items to restore from backup");
-            foreach (var (originalPath, backupPath, isDirectory) in backedUpItems)
-            {
-                // If the original path already exists (because the profile provided a replacement), skip.
-                if (Directory.Exists(originalPath) || File.Exists(originalPath))
-                    continue;
+            // Ensure the standard BepInEx folders exist even for an empty profile.
+            Directory.CreateDirectory(controller.SearchAbsolutePath(Constants.BepInExFolderName, Constants.PluginsFolder));
+            Directory.CreateDirectory(controller.SearchAbsolutePath(Constants.BepInExFolderName, Constants.ConfigFolder));
+            Directory.CreateDirectory(controller.SearchAbsolutePath(Constants.BepInExFolderName, Constants.PatchersFolder));
 
-                _logger.Information("Restoring missing item: {OriginalPath} from {BackupPath}", originalPath, backupPath);
-                try
-                {
-                    Directory.CreateDirectory(Path.GetDirectoryName(originalPath)!);
-                    if (isDirectory)
-                    {
-                        // Ensure parent exists (should already, but just in case)
-                        new DirectoryInfo(backupPath).AtomicallyMoveTo(originalPath);
-                    }
-                    else
-                    {
-                        File.Move(backupPath, originalPath);
-                    }
-                }
-                catch (Exception ex)
-                {
-                    _logger.Warning(ex, "Failed to restore {OriginalPath} from backup", originalPath);
-                }
-            }
-
+            _logger.Information("Profile '{ProfileName}' extracted successfully!", metadata.Name);
             return true;
         }
         catch (Exception e)
         {
-            _logger.Error(e, "Failed to extract the profile content.");
-            // Full restore from backup (all items)
-            RestoreAllFromBackup(backupDir.DirectoryInfo.FullName, controller.CurrentEnvironment!.RootPath);
-            _logger.Information("Restored from backup due to error.");
+            _logger.Error(e, "Failed to extract the profile content. Rolling back...");
+            RollbackManagedItems();
+            _logger.Information("Rollback completed.");
             return false;
         }
 
         // ---------- Local functions ----------
 
-        void BackupItem(string originalPath, string backupRoot)
+        void BackupItem(string originalPath)
         {
             _logger.Information("Attempt to backup '{OriginalPath}'", originalPath);
 
@@ -156,64 +183,59 @@ public sealed class ProfileZipExtractor(ILogger logger)
             var isFile = File.Exists(originalPath);
 
             if (!isDirectory && !isFile)
-            {
-                _logger.Information("Item to backup not found: {OriginalPath}", originalPath);
                 return;
-            }
 
-            var backupPath = (string)Path.Combine(backupRoot, Path.GetFileName(originalPath));
+            // Unique backup name to avoid collisions (e.g. two asset folders with the same name).
+            var backupPath = Path.Combine(backupRoot,
+                $"{backedUpItems.Count:D4}_{Path.GetFileName(originalPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))}");
             _logger.Information("Backing up into '{BackupPath}'", backupPath);
 
-            // Delete any previous backup with the same name (should not happen normally)
-            if (Directory.Exists(backupPath))
-                Directory.Delete(backupPath, true);
-            if (File.Exists(backupPath))
-                File.Delete(backupPath);
-
+            Directory.CreateDirectory(backupRoot);
             if (isDirectory)
                 new DirectoryInfo(originalPath).AtomicallyMoveTo(backupPath);
-            else // it's a file
-            {
-                // Ensure the backup directory exists
-                Directory.CreateDirectory(backupRoot);
-                File.Move(originalPath, backupPath);
-            }
+            else
+                File.Move(originalPath, backupPath, overwrite: true);
 
-            backedUpItems.Add((originalPath, backupPath, isDirectory));
+            backedUpItems[originalPath] = (backupPath, isDirectory);
         }
 
-        void RestoreAllFromBackup(string backupRoot, string rootPath)
+        void RollbackManagedItems()
         {
-            _logger.Information("Attempt to restore from backup folder '{BackupRoot}'", backupRoot);
-            if (!Directory.Exists(backupRoot))
+            foreach (var originalPath in managedPaths)
             {
-                _logger.Information("Backup root does not exist.");
-                return;
-            }
+                try
+                {
+                    // Remove whatever the failed switch placed at the managed location.
+                    if (Directory.Exists(originalPath))
+                        Directory.Delete(originalPath, true);
+                    else if (File.Exists(originalPath))
+                        File.Delete(originalPath);
 
-            foreach (var dir in Directory.EnumerateDirectories(backupRoot))
-            {
-                var originalPath = (string)Path.Combine(rootPath, Path.GetFileName(dir));
-                _logger.Information("Restoring directory '{Dir}' to '{OriginalPath}'...", dir, originalPath);
+                    if (!backedUpItems.TryGetValue(originalPath, out var backup))
+                        continue;
 
-                if (Directory.Exists(originalPath))
-                    Directory.Delete(originalPath, true);
+                    if (!Directory.Exists(backup.BackupPath) && !File.Exists(backup.BackupPath))
+                    {
+                        _logger.Warning("Backup is missing for '{OriginalPath}'.", originalPath);
+                        continue;
+                    }
 
-                Directory.Move(dir, originalPath);
-            }
+                    var parent = Path.GetDirectoryName(originalPath);
+                    if (!string.IsNullOrEmpty(parent))
+                        Directory.CreateDirectory(parent);
 
-            // Also handle any files that might have been backed up directly (e.g., asset files)
-            foreach (var file in Directory.EnumerateFiles(backupRoot))
-            {
-                var originalPath = (string)Path.Combine(rootPath, Path.GetFileName(file));
-                _logger.Information("Restoring file '{File}' to '{OriginalPath}'...", file, originalPath);
+                    if (backup.IsDirectory)
+                        new DirectoryInfo(backup.BackupPath).AtomicallyMoveTo(originalPath);
+                    else
+                        File.Move(backup.BackupPath, originalPath, overwrite: true);
 
-                if (File.Exists(originalPath))
-                    File.Delete(originalPath);
-
-                File.Move(file, originalPath);
+                    _logger.Information("Restored '{OriginalPath}' from backup.", originalPath);
+                }
+                catch (Exception ex)
+                {
+                    _logger.Error(ex, "Failed to restore '{OriginalPath}' from backup during rollback.", originalPath);
+                }
             }
         }
     }
 }
-

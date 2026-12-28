@@ -1,5 +1,6 @@
 using System.Text.Json.Serialization;
 using GottaManagePlus.Utils.JsonConverters;
+using GottaManagePlus.Utils.TomlConverters;
 
 namespace GottaManagePlus.Models.System;
 
@@ -78,7 +79,8 @@ public readonly partial struct OsPath : IEquatable<OsPath>
     public override bool Equals(object? obj) => obj is OsPath other && Equals(other);
 
     /// <inheritdoc/>
-    public override int GetHashCode() => NormalizedPath?.GetHashCode() ?? 0;
+    public override int GetHashCode() =>
+        StringComparer.OrdinalIgnoreCase.GetHashCode(NormalizedPath ?? string.Empty);
 
     /// <inheritdoc/>
     public override string ToString() => BasePath;
@@ -101,19 +103,27 @@ public readonly partial struct OsPath : IEquatable<OsPath>
             // Revert the Windows pattern if it happens to be one.
             if (path.StartsWith(longPathPrefix, StringComparison.OrdinalIgnoreCase))
             {
-                path = path.Substring(longPathPrefix.Length,
-                    path.Length - longPathPrefix.Length - 1)
+                path = path[longPathPrefix.Length..]
                     .Replace(windowsSpecialSeparator, Path.DirectorySeparatorChar);
             }
             return path;
         }
 
 
-        if (!path.StartsWith(longPathPrefix, StringComparison.OrdinalIgnoreCase))
-            path = longPathPrefix + path;
-
         path = path.Replace('/', windowsSpecialSeparator);
-        return path;
+
+        // Only fully-qualified paths get the Windows long-path prefix. Relative paths
+        // (e.g. manifest plugin/asset paths) must stay relative.
+        if (path.StartsWith(longPathPrefix, StringComparison.OrdinalIgnoreCase))
+            return path;
+
+        if (!Path.IsPathFullyQualified(path))
+            return path;
+
+        if (path.StartsWith(@"\\", StringComparison.Ordinal))
+            return @"\\?\UNC\" + path[2..];
+
+        return longPathPrefix + path;
     }
 }
 #endregion
