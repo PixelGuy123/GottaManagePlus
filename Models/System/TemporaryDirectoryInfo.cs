@@ -21,7 +21,7 @@ public class TemporaryDirectoryInfo(DirectoryInfo directoryInfo, ILogger? logger
         try
         {
             _logger?.Information("Cleaning up temporary directory '{dir}'.", DirectoryInfo.FullName);
-            if (DirectoryInfo.Exists) DirectoryInfo.Delete();
+            if (DirectoryInfo.Exists) DirectoryInfo.Delete(recursive: true);
         }
         catch { /* Suppress */ }
     }

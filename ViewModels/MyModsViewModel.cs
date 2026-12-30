@@ -116,9 +116,27 @@ public partial class MyModsViewModel : PageViewModel, IDisposable
         ManifestInPreview = mod;
 
     [RelayCommand]
-    public void EnableModOrNot(ObservableModManifest mod)
+    public async Task EnableModOrNot(ObservableModManifest mod)
     {
-        _modActivator.ToggleActivation(mod.InnerManifest, !mod.IsActivated); // Update in disk
+        var activate = !mod.IsActivated;
+        bool succeeded;
+        try
+        {
+            succeeded = _modActivator.ToggleActivation(mod.InnerManifest, activate);
+        }
+        catch (Exception e)
+        {
+            Log.Logger.Error("Failed to toggle activation for '{ModName}'.\n{Exception}", mod.InnerManifest.Name, e);
+            succeeded = false;
+        }
+
+        if (!succeeded)
+        {
+            mod.InnerManifest.Metadata.Activated = mod.IsActivated;
+            await _dialogService.NotifyUser(Constants.FailDialog,
+                $"Failed to {(activate ? "activate" : "deactivate")} '{mod.InnerManifest.Name}'. Check file permissions and try again.");
+        }
+
         mod.IsActivated = mod.InnerManifest.Metadata.Activated; // Update in memory
         OnPropertyChanged(nameof(ModsEnabledCount)); // Update mod count
     }
@@ -409,21 +427,25 @@ public partial class MyModsViewModel : PageViewModel, IDisposable
         var profileMetadata = _profileManager.ActiveProfile;
         if (profileMetadata == null) return;
 
-        var modDirectoryPath = modToDelete.GetPluginDirectoryFromManifest(_gameEnvironmentController);
-        if (!string.IsNullOrEmpty(modDirectoryPath) && Directory.Exists(modDirectoryPath))
+        bool deleted;
+        try
         {
-            try
-            {
-                // Uninstalls and update it afterward.
-                _modUninstaller.DeleteMod(modToDelete, profile => FillUpAllMods(profile.ModDataFiles));
-            }
-            catch (Exception e)
-            {
-                Log.Logger.Error("Failed to delete the mod directory for {ModName}!\n{Exception}", modToDelete.Name, e);
-                await _dialogService.NotifyUser(Constants.FailDialog,
-                    $"Failed to delete mod files for {modToDelete.Name}. Check file permissions.");
-                return;
-            }
+            deleted = _modUninstaller.DeleteMod(modToDelete, profile => FillUpAllMods(profile.ModDataFiles));
+        }
+        catch (Exception e)
+        {
+            Log.Logger.Error("Failed to delete the mod directory for {ModName}!\n{Exception}", modToDelete.Name, e);
+            await _dialogService.NotifyUser(Constants.FailDialog,
+                $"Failed to delete mod files for {modToDelete.Name}. Check file permissions.");
+            return;
+        }
+
+        if (!deleted)
+        {
+            FillUpAllMods(_profileManager.ActiveProfile?.ModDataFiles);
+            await _dialogService.NotifyUser(Constants.FailDialog,
+                $"Failed to delete mod files for {modToDelete.Name}. Check file permissions.");
+            return;
         }
 
         await _dialogService.GenerateBooleanLoadingProcess(
