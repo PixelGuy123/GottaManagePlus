@@ -38,28 +38,48 @@ public sealed class ProfileManager(
     /// </summary>
     /// <param name="newProfile">The new profile instance.</param>
     /// <param name="progress">The progress to be reported.</param>
+    /// <param name="saveCurrentProfile">Whether the currently active profile should be saved before switching.</param>
     /// <returns><see langword="true"/> if the exchanging is a success; otherwise, <see langword="false"/>.</returns>
-    public async Task<bool> SetActiveProfile(ProfileMetadata newProfile, IProgress<ProgressReport>? progress)
+    public async Task<bool> SetActiveProfile(ProfileMetadata newProfile, IProgress<ProgressReport>? progress, bool saveCurrentProfile = true)
     {
         _logger.Information("Switching from profile '{oldProfile}' to '{newProfile}'...", ActiveProfile?.Name, newProfile.Name);
-        // Saves the current profile.
-        await SaveActiveProfile(progress);
+        var previousProfile = ActiveProfile;
+
+        if (saveCurrentProfile)
+        {
+            try
+            {
+                await SaveActiveProfile(progress);
+            }
+            catch (Exception e)
+            {
+                _logger.Error(e, "Failed to save the active profile before switching.");
+                return false;
+            }
+        }
 
         // Tries to extract new profile.
-        var success = await _profileExtractor.ExtractProfileToEnvironmentAsync(newProfile, progress);
+        var success = await _profileExtractor.ExtractProfileToEnvironmentAsync(newProfile, progress,
+            previousProfile: previousProfile);
         if (!success)
         {
-            _logger.Warning("Profile switch failed!");
+            _logger.Warning("Profile switch failed! The previous environment was kept.");
             return false;
         }
 
         // Set new profile as active.
         ActiveProfile = newProfile;
         OnActiveProfileUpdate?.Invoke(newProfile);
-        
-        // Important Post-Update.
-        await _environmentSaver.SaveEnvironmentToProfileAsync(newProfile, progress);
-        
+
+        try
+        {
+            await _environmentSaver.SaveEnvironmentToProfileAsync(newProfile, progress);
+        }
+        catch (Exception e)
+        {
+            _logger.Warning(e, "Failed to refresh profile metadata after switching to '{Profile}'.", newProfile.Name);
+        }
+
         _logger.Information("Profile switch done successfully!");
         return true;
     }
@@ -78,70 +98,81 @@ public sealed class ProfileManager(
     /// Updates the repository of profiles by checking the local storage.
     /// </summary>
     /// <param name="preferredProfile">The preferred profile to be chosen after the process if possible.</param>
-    /// <param name="updateProfileDataBeforeSwitch">If <see langword="true"/>, the switched profile will be updated before being loaded-in</param>
+    /// <param name="updateProfileDataBeforeSwitch">If <see langword="true"/>, the target profile receives the current environment before loading in.</param>
+    /// <param name="forceExtract">If <see langword="true"/>, the target profile is extracted into the current environment even when it is already marked as active (for example after the game folder changed).</param>
     /// <param name="progress">The progress to be reported.</param>
-    public async Task<bool> UpdateProfileRepository(string? preferredProfile, bool updateProfileDataBeforeSwitch, IProgress<ProgressReport>? progress)
+    public async Task<bool> UpdateProfileRepository(string? preferredProfile, bool updateProfileDataBeforeSwitch, bool forceExtract, IProgress<ProgressReport>? progress)
     {
         // Progress report.
         progress?.Report(new ProgressReport("Updating Profiles", "Scanning local storage..."));
-        
+
         // Make a copy of the profiles in case of error.
         var safeProfileListCopy = new List<ProfileMetadata>(_repository.GetAll());
+        var previousActiveProfile = ActiveProfile;
 
         try
         {
             // Reloads the repository.
             _profileScanner.ScanAndLoadProfiles();
 
-            // If the repository is empty, make a default profile.
             if (_repository.IsEmpty)
             {
-                ActiveProfile = null;
                 var profile = await _creator.CreateProfileFromCurrentEnvironment(ProfileMetadata.DefaultName, progress);
-                if (profile != null) // Reminder that SetActiveProfile automatically saves the profile too.
-                    await SetActiveProfile(profile, progress);
-                else
-                    throw new InvalidOperationException("No profile has been selected!");
-            }
-            
-            // If the profile is already set, search for it.
-            if (!string.IsNullOrEmpty(preferredProfile) &&
-                _repository.TryGet(preferredProfile, out var profileMetadata))
-            {
-                // If this is true, the profile receives the new environment before loading in.
-                if (updateProfileDataBeforeSwitch)
+                if (profile == null)
                 {
-                    _logger.Information("Updating profile's data before switch...");
-                    await _environmentSaver.SaveEnvironmentToProfileAsync(profileMetadata, progress);
+                    _logger.Error("Failed to create the default profile.");
+                    RollbackRepository();
+                    return false;
                 }
 
-                // Switch to that profile.
-                await SetActiveProfile(profileMetadata, progress);
+                ActiveProfile = profile;
+                OnActiveProfileUpdate?.Invoke(profile);
                 return true;
             }
 
-            // Get the current profile.
-            var currentProfile = _repository.GetAll()[0];
-            
+            ProfileMetadata targetProfile;
+            if (!string.IsNullOrEmpty(preferredProfile) && _repository.TryGet(preferredProfile, out var preferred))
+                targetProfile = preferred;
+            else
+                targetProfile = _repository.GetAll()[0];
+
             // If this is true, the profile receives the new environment before loading in.
             if (updateProfileDataBeforeSwitch)
             {
                 _logger.Information("Updating profile's data before switch...");
-                await _environmentSaver.SaveEnvironmentToProfileAsync(currentProfile, progress);
+                await _environmentSaver.SaveEnvironmentToProfileAsync(targetProfile, progress);
             }
 
-            // If the repository isn't empty, pick the first profile available.
-            await SetActiveProfile(currentProfile, progress);
+            var alreadyActive = previousActiveProfile != null &&
+                                string.Equals(previousActiveProfile.Name, targetProfile.Name, StringComparison.OrdinalIgnoreCase);
+            if (alreadyActive && !updateProfileDataBeforeSwitch && !forceExtract)
+            {
+                ActiveProfile = targetProfile;
+                OnActiveProfileUpdate?.Invoke(targetProfile);
+                return true;
+            }
+
+            if (!await SetActiveProfile(targetProfile, progress, saveCurrentProfile: false))
+            {
+                _logger.Error("Failed to activate profile '{Profile}' while updating the repository.", targetProfile.Name);
+                RollbackRepository();
+                return false;
+            }
+
             return true;
         }
         catch (Exception e)
         {
             _logger.Error(e, "Error while updating profile list.");
-            
-            // Roll back on the repository's profiles.
+            RollbackRepository();
+            return false;
+        }
+
+        void RollbackRepository()
+        {
             _repository.Clear();
             safeProfileListCopy.ForEach(p => _repository.Add(p));
-            return false;
+            ActiveProfile = previousActiveProfile;
         }
     }
 }

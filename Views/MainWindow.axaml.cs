@@ -13,6 +13,14 @@ public partial class MainWindow : Window
         InitializeComponent();
     }
 
+    protected override async void OnOpened(EventArgs e)
+    {
+        base.OnOpened(e);
+
+        if (DataContext is MainWindowViewModel viewModel)
+            await viewModel.InitializeAsync();
+    }
+
     // Main Window Close
     protected override async void OnClosing(WindowClosingEventArgs e)
     {

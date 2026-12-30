@@ -148,13 +148,10 @@ public partial class SettingsViewModel : PageViewModel
             settings.Theme = CurrentSaveState.Theme;
             // Saving cancel on security issues setting
             settings.CancelOnSecurityIssues = CurrentSaveState.CancelOnSecurityIssues;
-
-            // Saving executable path to the folder validator
-            _gameEnvironmentController.SetNewEnvironment(settings.BaldiPlusExecutablePath);
         });
         
         // Saving dialog
-        await _dialogService.GenerateBooleanLoadingProcess(
+        var saved = await _dialogService.GenerateBooleanLoadingProcess(
             $"""
              Failed to save the settings. You can try again.
              If it doesn't work, you can try:
@@ -162,6 +159,18 @@ public partial class SettingsViewModel : PageViewModel
              """,
             null,
             "Saving settings...", "Saving...", (Delegate)_settingsService.SaveAsync);
+
+        if (saved)
+        {
+            var newExecutablePath = CurrentSaveState.GameExecutablePath;
+            var currentEnvironment = _gameEnvironmentController.CurrentEnvironment;
+            if (!string.IsNullOrEmpty(newExecutablePath) &&
+                !string.Equals(currentEnvironment?.ExecutablePath.BasePath, newExecutablePath,
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                _gameEnvironmentController.SetNewEnvironment(newExecutablePath);
+            }
+        }
         
         // Quit if necessary dialog
         if (CurrentSaveState.HasChangesThatRequiresRestart(previousSettings) && await _dialogService.PromptUserQuestion("Restart Required", "To see the changes, you'll need to restart the application.\nYou can still use the mod manager normally.", DialogServiceUtils.QuestionAnswerType.ProceedOrCancel))

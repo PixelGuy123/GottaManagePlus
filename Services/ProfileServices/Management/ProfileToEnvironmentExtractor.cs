@@ -30,7 +30,8 @@ public sealed class ProfileToEnvironmentExtractor(
     public async Task<bool> ExtractProfileToEnvironmentAsync(
         ProfileMetadata metadata,
         IProgress<ProgressReport>? progress,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        ProfileMetadata? previousProfile = null)
     {
         
         // Get the profile's physical path.
@@ -53,7 +54,8 @@ public sealed class ProfileToEnvironmentExtractor(
             _controller.CurrentEnvironment!.RootPath,
             _controller,
             progress,
-            cancellationToken);
+            cancellationToken,
+            previousProfile);
         
         if (success) _logger.Information("Successfully extracted profile!");
         else _logger.Information("Failed to extract profile!");

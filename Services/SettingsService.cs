@@ -85,7 +85,7 @@ public sealed class SettingsService
             _ => ThemeVariant.Default
         };
         
-        _logger.Information("Theme set to {Theme} on startup", theme);
+        _logger.Information("Theme set to {Theme}", theme);
     }
 
     /// <summary>
@@ -94,13 +94,13 @@ public sealed class SettingsService
     public void Update(Action<AppSettings> mutate)
     {
         ArgumentNullException.ThrowIfNull(mutate);
-     
-        Dispatcher.UIThread.Post(() =>
+
+        lock (_appSettings)
         {
             mutate(_appSettings);
             ApplyConstraints(_appSettings);
             _logger.Debug("Settings updated in memory");
-        });
+        }
     }
 
     /// <summary>
@@ -113,11 +113,18 @@ public sealed class SettingsService
         try
         {
             _logger.Information("Saving settings to {FilePath}", _filePath);
-            var json = JsonSerializer.Serialize(_appSettings, AppSettingsContext.Default.AppSettings);
+            string json;
+            lock (_appSettings)
+            {
+                json = JsonSerializer.Serialize(_appSettings, AppSettingsContext.Default.AppSettings);
+            }
 
-            // write to temp file, then replace
+            var directory = Path.GetDirectoryName(_filePath);
+            if (!string.IsNullOrEmpty(directory))
+                Directory.CreateDirectory(directory);
+
             await File.WriteAllTextAsync(tempPath, json);
-            File.Replace(tempPath, _filePath, null);
+            File.Move(tempPath, _filePath, overwrite: true);
 
             _logger.Information("Settings successfully saved");
             return true;
@@ -130,8 +137,14 @@ public sealed class SettingsService
         finally
         {
             // Deletes tempPath if available
-            if (File.Exists(tempPath))
-                File.Delete(tempPath);
+            try
+            {
+                if (File.Exists(tempPath))
+                    File.Delete(tempPath);
+            }
+            catch
+            {
+            }
         }
     }
 }

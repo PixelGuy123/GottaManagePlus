@@ -6,6 +6,7 @@ using GottaManagePlus.Interfaces;
 using GottaManagePlus.Services;
 using System.Collections.ObjectModel;
 using Avalonia.Threading;
+using GottaManagePlus.Interfaces.GameEnvironment;
 using GottaManagePlus.Interfaces.ProfileManagement;
 using GottaManagePlus.Models;
 using GottaManagePlus.Models.GameEnvironments;
@@ -14,6 +15,7 @@ using GottaManagePlus.Services.ExplorerServices;
 using GottaManagePlus.Services.GameEnvironmentServices;
 using GottaManagePlus.Services.ProfileServices;
 using GottaManagePlus.Utils;
+using Serilog;
 
 namespace GottaManagePlus.ViewModels;
 
@@ -33,6 +35,9 @@ public partial class MainWindowViewModel : ViewModelBase, IDialogProvider
     private readonly DirectoryLauncher _directoryLauncher = null!;
     private readonly ProfileRepository _profileRepository = null!;
 
+    private readonly SemaphoreSlim _environmentOperationLock = new(1, 1);
+    private bool _isInitializing;
+    private bool _initializationStarted;
 
     // Observable Properties
     [ObservableProperty]
@@ -43,8 +48,8 @@ public partial class MainWindowViewModel : ViewModelBase, IDialogProvider
 
     [ObservableProperty] 
     public partial bool SideMenuOpen { get; set; } = Design.IsDesignMode;
-    [ObservableProperty]
 
+    [ObservableProperty]
     public partial bool ExecutablePathSet { get; set; } = Design.IsDesignMode;
 
     [ObservableProperty]
@@ -134,69 +139,89 @@ public partial class MainWindowViewModel : ViewModelBase, IDialogProvider
         // Cache on start
         _dialogService.GetDialog<AppInfoDialogViewModel>();
 
-        // Profile Update
         ProfileMetadataCollection = new ObservableCollection<ProfileMetadata>(_profileRepository.GetAll());
 
-        // **** Settings Setup ****
-        gameEnvironmentController.OnEnvironmentUpdate += (newEnvironment, _) =>
-        {
-            // Update Executable Path flag.
-            var previouslyPathSet = ExecutablePathSet;
-            ExecutablePathSet = newEnvironment != null && !string.IsNullOrEmpty(newEnvironment.ExecutablePath);
+        gameEnvironmentController.OnEnvironmentUpdate += HandleEnvironmentUpdate;
 
-            // If a new environment was set, update the repository.
-            if (ExecutablePathSet)
-            {
-                Dispatcher.UIThread.Invoke(async () => 
-                    await UpdateProfileRepository(
-                        await UpdateEnvironmentSnapshot(!previouslyPathSet && ExecutablePathSet)));
-            }
-        };
-
-        // If the executable is all set, then the manager should visualize the mods
-        gameEnvironmentController.SetNewEnvironment(_settingsService.CurrentSettings.BaldiPlusExecutablePath);
-        if (gameEnvironmentController.CurrentEnvironment != null)
-        {
-            // Set the executable path to true
-            ExecutablePathSet = true;
-
-            // Change pages
-            CurrentPage = _pageFactory.GetPageViewModel<MyModsViewModel>();
-        }
-        else // Otherwise, force the user to set that manually
-        {
-            var settings = _pageFactory.GetPageViewModel<SettingsViewModel>();
-            CurrentPage = settings;
-
-            // Display that one needed dialog
-            settings.DisplayGameFolderRequirementFolder();
-        }
-
-        // Update the Profile Selection for the settings.
-        _profileManager.OnActiveProfileUpdate +=
-            newProfile =>
-            {
-                // Update profile count
-                SelectedProfile = newProfile;
-                ProfileMetadataCollection = new ObservableCollection<ProfileMetadata>(_profileRepository.GetAll());
-
-                // Update settings
-                _settingsService.Update(settings =>
-                    settings.CurrentProfileSet = newProfile?.Name ?? ProfileMetadata.DefaultName);
-                
-                // Update Snapshot
-                Dispatcher.UIThread.Invoke(async () => await UpdateEnvironmentSnapshot(false));
-            };
+        _profileManager.OnActiveProfileUpdate += HandleActiveProfileUpdate;
     }
 
-    // ---- Public ----
+
+    /// <summary>
+    /// Initializes the window once it has been opened: sets up the game environment, loads the
+    /// profile repository and selects the initial page. Must be invoked on the UI thread.
+    /// </summary>
+    public async Task InitializeAsync()
+    {
+        if (_initializationStarted) return;
+        _initializationStarted = true;
+        _isInitializing = true;
+
+        try
+        {
+            if (!await _environmentOperationLock.WaitAsync(0))
+                return;
+
+            try
+            {
+                var savedPath = _settingsService.CurrentSettings.BaldiPlusExecutablePath;
+                _gameEnvironmentController.SetNewEnvironment(savedPath);
+
+                var environment = _gameEnvironmentController.CurrentEnvironment;
+                ExecutablePathSet = environment != null && !string.IsNullOrEmpty(environment.ExecutablePath.BasePath);
+
+                if (ExecutablePathSet && environment != null)
+                {
+                    var adaptToEnvironment = await UpdateEnvironmentSnapshot(true);
+                    await UpdateProfileRepository(adaptToEnvironment, forceExtract: false);
+
+                    if (_profileManager.ActiveProfile != null)
+                    {
+                        await UpdateEnvironmentSnapshot(false);
+                        CurrentPage = _pageFactory!.GetPageViewModel<MyModsViewModel>();
+                    }
+                }
+                else
+                {
+                    var settings = _pageFactory!.GetPageViewModel<SettingsViewModel>();
+                    CurrentPage = settings;
+
+                    settings.DisplayGameFolderRequirementFolder();
+                }
+            }
+            finally
+            {
+                _environmentOperationLock.Release();
+            }
+        }
+        catch (Exception e)
+        {
+            Log.Logger.Error(e, "Failed to initialize the main window.");
+            try
+            {
+                var settings = _pageFactory!.GetPageViewModel<SettingsViewModel>();
+                CurrentPage = settings;
+                await _dialogService.NotifyUser(Constants.FailDialog,
+                    $"GMP failed to initialize the game environment properly.\nIf this issue persists, try:\n{Constants.CommonIssuesSolution}");
+            }
+            catch
+            {
+            }
+        }
+        finally
+        {
+            _isInitializing = false;
+        }
+    }
+
     public async Task<bool> HandleSettingsSave(bool promptCancelOption)
     {
-        // Update snapshot
-        await UpdateEnvironmentSnapshot(false);
-        
+        if (_gameEnvironmentController.CurrentEnvironment != null)
+            await UpdateEnvironmentSnapshot(false);
+
         // Loading dialog for saving active profile
         if (!(_profileRepository.IsEmpty || // Or, if there are no profiles to save, skip this dialog
+              _gameEnvironmentController.CurrentEnvironment == null ||
               await _dialogService.GenerateBooleanLoadingProcess(
                   "Failed to save the active profile!",
                   null,
@@ -212,16 +237,104 @@ public partial class MainWindowViewModel : ViewModelBase, IDialogProvider
         }
 
         // Then, one for saving settings
-        return promptCancelOption | await _dialogService.GenerateBooleanLoadingProcess(
+        var settingsSaved = await _dialogService.GenerateBooleanLoadingProcess(
             !promptCancelOption ? null : "Failed to save the settings. You can try again.",
             null,
-            "Saving settings...", null, (Delegate)_settingsService.SaveAsync
-        );
+            "Saving settings...", null, (Delegate)_settingsService.SaveAsync);
+
+        if (settingsSaved) return true;
+        if (!promptCancelOption) return true;
+
+        return await _dialogService.PromptUserQuestion(
+            "Failed to save settings!",
+            "Are you sure you still want to leave the application without saving changes?");
     }
 
     // ----- Private -----
 
     #region Main Window
+
+    private void HandleActiveProfileUpdate(ProfileMetadata? newProfile)
+    {
+        if (Dispatcher.UIThread.CheckAccess())
+            ApplyActiveProfileUpdate(newProfile);
+        else
+            Dispatcher.UIThread.Post(() => ApplyActiveProfileUpdate(newProfile));
+    }
+
+    private void ApplyActiveProfileUpdate(ProfileMetadata? newProfile)
+    {
+        SelectedProfile = newProfile ?? _profileManager.ActiveProfile;
+        ProfileMetadataCollection = new ObservableCollection<ProfileMetadata>(_profileRepository.GetAll());
+
+        _settingsService.Update(settings =>
+            settings.CurrentProfileSet = newProfile?.Name ?? ProfileMetadata.DefaultName);
+    }
+
+    private void HandleEnvironmentUpdate(IGameEnvironment? newEnvironment, IGameEnvironment? previousEnvironment)
+    {
+        if (_isInitializing) return;
+
+        if (newEnvironment == null)
+        {
+            ExecutablePathSet = false;
+            return;
+        }
+
+        var previouslyPathSet = ExecutablePathSet;
+        ExecutablePathSet = !string.IsNullOrEmpty(newEnvironment.ExecutablePath.BasePath);
+
+        if (previousEnvironment != null && IsSameEnvironment(newEnvironment, previousEnvironment))
+            return;
+
+        Dispatcher.UIThread.Post(
+            () => _ = HandleEnvironmentChangedAsync(previouslyPathSet, newEnvironment),
+            DispatcherPriority.Background);
+    }
+
+    private static bool IsSameEnvironment(IGameEnvironment first, IGameEnvironment second)
+    {
+        try
+        {
+            return string.Equals(
+                Path.GetFullPath(first.RootPath.BasePath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                Path.GetFullPath(second.RootPath.BasePath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private async Task HandleEnvironmentChangedAsync(bool previouslyPathSet, IGameEnvironment environment)
+    {
+        if (_isInitializing) return;
+        if (!await _environmentOperationLock.WaitAsync(0)) return;
+
+        try
+        {
+            if (!ReferenceEquals(_gameEnvironmentController.CurrentEnvironment, environment)) return;
+
+            var adaptToEnvironment = await UpdateEnvironmentSnapshot(true);
+            await UpdateProfileRepository(adaptToEnvironment, forceExtract: previouslyPathSet);
+
+            if (_profileManager.ActiveProfile == null) return;
+
+            await UpdateEnvironmentSnapshot(false);
+
+            if (!previouslyPathSet && CurrentPage is not MyModsViewModel)
+                CurrentPage = _pageFactory!.GetPageViewModel<MyModsViewModel>();
+        }
+        catch (Exception e)
+        {
+            Log.Logger.Error(e, "Failed to handle the game environment change.");
+        }
+        finally
+        {
+            _environmentOperationLock.Release();
+        }
+    }
 
     private void GoTo<TVm>()
         where TVm : PageViewModel
@@ -243,7 +356,7 @@ public partial class MainWindowViewModel : ViewModelBase, IDialogProvider
     /// <summary>
     /// Checks whether there's a default profile available or not. If not, one is created automatically.
     /// </summary>
-    private async Task UpdateProfileRepository(bool updateProfileDataBeforeSwitch)
+    private async Task UpdateProfileRepository(bool updateProfileDataBeforeSwitch, bool forceExtract = false)
     {
         // Messages Setup
         const string firstAttemptFail =
@@ -264,7 +377,8 @@ public partial class MainWindowViewModel : ViewModelBase, IDialogProvider
                     "Profile Repository Update", "Updating Profile Repository...",
                     (Delegate)_profileManager.UpdateProfileRepository,
                     _settingsService.CurrentSettings.CurrentProfileSet,
-                    updateProfileDataBeforeSwitch   
+                    updateProfileDataBeforeSwitch,
+                    forceExtract
                 ))
             {
                 // If the user chooses "No", close the application.
@@ -287,6 +401,8 @@ public partial class MainWindowViewModel : ViewModelBase, IDialogProvider
     // False means no changes needed; True means user wants to overwrite profile.
     private async Task<bool> UpdateEnvironmentSnapshot(bool raiseQuestionIfDifferencesDetected)
     {
+        if (_gameEnvironmentController.CurrentEnvironment == null) return false;
+
         // TODO: Localization here
         const string question = """
                                 Conflict detected between GMP's working directory's settings and the current profile's settings. The content inside the loaded profile differs from what the current working directory has stored.
@@ -295,17 +411,18 @@ public partial class MainWindowViewModel : ViewModelBase, IDialogProvider
                                 ADAPT: Merge the profile's data with the active mods (keep the current mods, adds any missing ones from the profile).
                                 IGNORE: Ignore the working directory's settings and potentially overwrite with the profile's content.
                                 """;
-        
+
         // If the snapshot returns true, there's a difference to be solved.
-        var result = await _dialogService.GenerateGenericLoadingProcess(
+        var (success, result) = await _dialogService.GenerateGenericLoadingProcess(
                 null,
                 null,
                 "Updating Environment", "Checking for snapshot differences...",
                 (Delegate)_gameEnvironmentController.UpdateEnvironmentSnapshot
             );
 
-        if (result.Result is not SnapshotChangeReport { HasChanges: true } report ||
-            !raiseQuestionIfDifferencesDetected) return true;
+        if (!success || result is not SnapshotChangeReport report) return false;
+        if (!report.HasChanges || !raiseQuestionIfDifferencesDetected) return true;
+
         // Show the snapshot changes in a dialog with TreeDataGrid
         var logContainer = report.ToLogContainer();
         var confirmViewModel = _dialogService.GetDialog<ConfirmDialogViewModel>();
@@ -313,7 +430,6 @@ public partial class MainWindowViewModel : ViewModelBase, IDialogProvider
         await _dialogService.ShowDialog(confirmViewModel);
             
         return confirmViewModel.Confirmed; // True = Adapt, False = Ignore
-
     }
 
     #endregion
@@ -325,6 +441,17 @@ public partial class MainWindowViewModel : ViewModelBase, IDialogProvider
         if (!await _dialogService.PromptUserQuestion(
                 $"Export '{profile.Name}'?",
                 $"Are you sure you want to export '{profile.Name}'?")) return;
+
+        var activeProfile = _profileManager.ActiveProfile;
+        if (activeProfile != null && _gameEnvironmentController.CurrentEnvironment != null &&
+            string.Equals(activeProfile.Name, profile.Name, StringComparison.OrdinalIgnoreCase))
+        {
+            if (!await _dialogService.GenerateBooleanLoadingProcess(
+                    $"Failed to save the active profile before exporting.\n{Constants.CommonIssuesSolution}",
+                    null, "Profile Export", "Preparing profile for export...",
+                    (Delegate)_profileManager.SaveActiveProfile))
+                return;
+        }
 
         if (!await _dialogService.GenerateBooleanLoadingProcess(
                 failDialogDescription:
@@ -347,11 +474,17 @@ public partial class MainWindowViewModel : ViewModelBase, IDialogProvider
             return;
 
         // Attempts to delete the profile.
-        await _dialogService.GenerateBooleanLoadingProcess(
+        var deleted = await _dialogService.GenerateBooleanLoadingProcess(
             $"Failed to delete the profile '{profile.Name}'.",
             $"Successfully deleted the profile '{profile.Name}'.",
             "Deleting profile...", null, (Delegate)_profileDestructor.DeleteProfile, profile
         );
+
+        if (!deleted) return;
+
+        ApplyActiveProfileUpdate(_profileManager.ActiveProfile);
+        if (_gameEnvironmentController.CurrentEnvironment != null)
+            await UpdateEnvironmentSnapshot(false);
     }
 
     private async Task CreateProfileUiAsync()
@@ -364,12 +497,14 @@ public partial class MainWindowViewModel : ViewModelBase, IDialogProvider
         // If not confirmed, cancel.
         if (!creatingPfDialog.Confirmed) return;
 
+        var succeeded = false;
+
         // Get the index.
         switch (creatingPfDialog.SelectedTabIndex)
         {
             case 0: // Create New
             {
-                await _dialogService.GenerateBooleanLoadingProcess(
+                succeeded = await _dialogService.GenerateBooleanLoadingProcess(
                     "Failed to create the profile!",
                     $"Created \'{creatingPfDialog.ProfileName}\' successfully!",
                     "Creating new profile...", null, (Delegate)_profileCreator.CreateProfile,
@@ -387,7 +522,7 @@ public partial class MainWindowViewModel : ViewModelBase, IDialogProvider
                 if (sourceProfile == null) return;
 
                 // Clone profile.
-                await _dialogService.GenerateBooleanLoadingProcess(
+                succeeded = await _dialogService.GenerateBooleanLoadingProcess(
                     "Failed to clone the profile!",
                     $"Cloned to \'{creatingPfDialog.CloneProfileName}\' successfully!",
                     "Cloning profile...", "Selecting profile and cloning it...",
@@ -396,7 +531,9 @@ public partial class MainWindowViewModel : ViewModelBase, IDialogProvider
             }
             case 2: // Import
             {
-                await _dialogService.GenerateBooleanLoadingProcess(
+                if (string.IsNullOrEmpty(creatingPfDialog.ProfileImportPath)) return;
+
+                succeeded = await _dialogService.GenerateBooleanLoadingProcess(
                     "Failed to import the profile!",
                     $"Imported \'{Path.GetFileName(creatingPfDialog.ProfileImportPath)}\' successfully!",
                     "Importing profile...", "Selecting profile and importing it...",
@@ -405,13 +542,12 @@ public partial class MainWindowViewModel : ViewModelBase, IDialogProvider
             }
         }
         
-        // Update profile list.
+        if (!succeeded) return;
         await UpdateProfileRepository(false);
     }
 
     private async Task SwitchProfileUiAsync(ProfileMetadata profile)
     {
-       
         if (_profileManager.ActiveProfile == profile) return;
 
         if (!await _dialogService.PromptUserQuestion(
@@ -420,11 +556,14 @@ public partial class MainWindowViewModel : ViewModelBase, IDialogProvider
             return;
 
         // Loading process
-        await _dialogService.GenerateBooleanLoadingProcess(
+        var switched = await _dialogService.GenerateBooleanLoadingProcess(
             $"Failed to switch the profile \'{profile.Name}\' due to an unknown reason.\nIf this issue persists, you can try:\n{Constants.CommonIssuesSolution}",
             $"Successfully switched to \'{profile.Name}\'.",
             null, null, (Delegate)_profileManager.SetActiveProfile, profile
         );
+
+        if (switched && _gameEnvironmentController.CurrentEnvironment != null)
+            await UpdateEnvironmentSnapshot(false);
     }
 
     #endregion
