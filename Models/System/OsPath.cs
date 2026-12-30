@@ -71,7 +71,7 @@ public readonly partial struct OsPath : IEquatable<OsPath>
     /// <summary>
     /// Determines whether this instance is equal to another <see cref="OsPath"/>.
     /// </summary>
-    /// <param name="other">The other <see cref="OsPath"/> to compare.</param>
+    /// <param name="other">The other <see cref="OsPath"/>.</param>
     /// <returns><c>true</c> if both paths are equal; otherwise, <c>false</c>.</returns>
     public bool Equals(OsPath other) => string.Equals(NormalizedPath, other.NormalizedPath, StringComparison.OrdinalIgnoreCase);
 
@@ -91,6 +91,7 @@ public readonly partial struct OsPath : IEquatable<OsPath>
     /// </summary>
     /// <param name="path">The raw path string.</param>
     /// <returns>The normalized path string.</returns>
+    /// <exception cref="ArgumentException">The path is a network/UNC path.</exception>
     private static string Normalize(string path)
     {
         if (string.IsNullOrEmpty(path))
@@ -98,10 +99,23 @@ public readonly partial struct OsPath : IEquatable<OsPath>
 
         const string longPathPrefix = @"\\?\";
         const char windowsSpecialSeparator = '\\';
+
+        bool usesSpecialLongPathPrefix = path.StartsWith(longPathPrefix, StringComparison.OrdinalIgnoreCase);
+        bool usesSpecialNetworkPrefix = path.StartsWith(@"\\", StringComparison.OrdinalIgnoreCase);
+        
+        // The game manager only supports local game folders; accepting network paths could
+        // bypass local-folder containment checks and expose remote files to untrusted manifests.
+        if (path.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase) ||
+            path.StartsWith("//", StringComparison.OrdinalIgnoreCase) ||
+            (usesSpecialNetworkPrefix && !usesSpecialLongPathPrefix))
+        {
+            throw new ArgumentException("Network/UNC paths are not supported.", nameof(path));
+        }
+        
         if (!OperatingSystem.IsWindows())
         {
             // Revert the Windows pattern if it happens to be one.
-            if (path.StartsWith(longPathPrefix, StringComparison.OrdinalIgnoreCase))
+            if (usesSpecialLongPathPrefix)
             {
                 path = path[longPathPrefix.Length..]
                     .Replace(windowsSpecialSeparator, Path.DirectorySeparatorChar);
@@ -112,13 +126,13 @@ public readonly partial struct OsPath : IEquatable<OsPath>
 
         path = path.Replace('/', windowsSpecialSeparator);
 
-        if (path.StartsWith(longPathPrefix, StringComparison.OrdinalIgnoreCase))
+        if (usesSpecialLongPathPrefix)
             return path;
 
         if (!Path.IsPathFullyQualified(path))
             return path;
 
-        if (path.StartsWith(@"\\", StringComparison.Ordinal))
+        if (usesSpecialNetworkPrefix)
             return @"\\?\UNC\" + path[2..];
 
         return longPathPrefix + path;
