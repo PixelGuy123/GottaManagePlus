@@ -5,7 +5,7 @@ namespace GottaManagePlus.Interfaces.ProfileManagement;
 
 public interface IProfileExportController
 {
-    void ExportProfile(ProfileMetadata profile);
+    bool ExportProfile(ProfileMetadata profile);
     ProfileMetadata? ReadExportedProfile(string path);
-    void ExtractExportedProfile(string path);
+    bool ExtractExportedProfile(string path);
 }
