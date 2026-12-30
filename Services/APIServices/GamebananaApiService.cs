@@ -66,9 +66,12 @@ public class GamebananaApiService(IHttpClientFactory httpClientFactory)
         try
         {
             // Try to request to GB.
-            var urlToUse = string.IsNullOrWhiteSpace(searchTerm)
+            var encodedTerm = string.IsNullOrWhiteSpace(searchTerm)
+                ? null
+                : Uri.EscapeDataString(searchTerm.Trim());
+            var urlToUse = encodedTerm == null
                 ? $"/Mod/Index?_nPerpage=15&_aFilters[Generic_Category]=4609&_nPage={page}"
-                : $"/Mod/Index?_nPerpage=15&_aFilters[Generic_Category]=4609&_aFilters[Generic_Name]=contains,{searchTerm}&_nPage={page}";
+                : $"/Mod/Index?_nPerpage=15&_aFilters[Generic_Category]=4609&_aFilters[Generic_Name]=contains,{encodedTerm}&_nPage={page}";
             // URL: https://gamebanana.com/apiv12/Mod/Index?_nPerpage=15&_aFilters[Generic_Category]=4609&_nPage={page}&_aFilters[Generic_Name]=contains,{searchTerm}
             var response = await _httpClientFactory.CreateClient(ClientName)
                 .GetAsync($"{apiVersion}{urlToUse}", cancellationToken);
@@ -152,9 +155,21 @@ public class GamebananaApiService(IHttpClientFactory httpClientFactory)
     {
         try
         {
-            if (!File.GetAttributes(fileDestinationPath).HasFlag(FileAttributes.Directory))
-                return Result<string>.Failure("Destination Path is not a directory.");
-        
+            if (!Directory.Exists(fileDestinationPath))
+                return Result<string>.Failure("Destination path is not an existing directory.");
+
+            var rawFileName = file.FileName ?? string.Empty;
+            var safeFileName = Path.GetFileName(rawFileName);
+            if (string.IsNullOrWhiteSpace(safeFileName) || safeFileName is "." or ".." ||
+                !string.Equals(safeFileName, rawFileName, StringComparison.Ordinal) ||
+                safeFileName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+            {
+                return Result<string>.Failure($"The server returned an invalid file name ('{rawFileName}').");
+            }
+
+            if (string.IsNullOrWhiteSpace(file.DownloadUrl))
+                return Result<string>.Failure("The file does not provide a download URL.");
+
             // HTTP Request
             var httpClient = _httpClientFactory.CreateClient(ClientName);
 
@@ -174,15 +189,15 @@ public class GamebananaApiService(IHttpClientFactory httpClientFactory)
             // Prepare Temporary Download Location
             using var tempDir = controller.CreateTempSubdirectory(logger);
         
-            // Create file for writing (disposed manually in finally block)
-            var tempFilePath = Path.Combine(tempDir.DirectoryInfo.FullName, file.FileName);
-            var destinationPath = Path.Combine(fileDestinationPath, file.FileName);
+            var tempFilePath = Path.Combine(tempDir.DirectoryInfo.FullName, safeFileName);
+            var destinationPath = Path.Combine(fileDestinationPath, safeFileName);
         
             logger?.Information("Initialized download of file ({file})", file.ToString());
-            
+
         
             // Download file to temp folder
-            await using (var fileStream = File.OpenWrite(tempFilePath))
+            await using (var fileStream = new FileStream(tempFilePath, FileMode.Create, FileAccess.Write,
+                             FileShare.None, defaultStreamAllocationBuffer, useAsync: true))
             {
                 // Download with Progress Reporting
                 var contentLength = response.Content.Headers.ContentLength;
@@ -209,8 +224,7 @@ public class GamebananaApiService(IHttpClientFactory httpClientFactory)
                 }
             }
             
-            // Move the written file it to the right destination.
-            File.Move(tempFilePath, destinationPath);
+            File.Move(tempFilePath, destinationPath, overwrite: true);
             logger?.Information("Downloaded file to '{path}'", destinationPath);
             progress?.Report(new ProgressReport($"Downloaded file successfully to '{destinationPath}'"));
             
@@ -270,7 +284,7 @@ public class GamebananaApiService(IHttpClientFactory httpClientFactory)
                 // Report progress if provider is set and content length is known
                 if (progress == null || !contentLength.HasValue) continue;
                 progress.Report(
-                    new ProgressReport(totalBytesRead, contentLength.Value * 100,
+                    new ProgressReport(totalBytesRead, contentLength.Value,
                         currentStatus: "Retrieving image from URL...", usePercentage: true));
             }
 
