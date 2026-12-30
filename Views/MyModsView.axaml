@@ -142,8 +142,7 @@
                                             <TextBlock Text="Choose an option:" FontWeight="SemiBold" />
                                             <Button 
                                                 Classes="YCTPButton"
-                                                Command="{Binding AddModLocally}"
-                                                CommandParameter="False"
+                                                Command="{Binding AddModArchiveLocally}"
                                                 Click="CloseAddModFlyout"
                                                 Width="256"
                                                 Height="48"
@@ -155,8 +154,7 @@
                                             </Button>
                                             <Button 
                                                 Classes="YCTPButton"
-                                                Command="{Binding AddModLocally}"
-                                                CommandParameter="True"
+                                                Command="{Binding AddModPluginLocally}"
                                                 Click="CloseAddModFlyout"
                                                 Width="256"
                                                 Height="48"

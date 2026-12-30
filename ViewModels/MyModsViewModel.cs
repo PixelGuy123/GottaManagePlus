@@ -98,13 +98,28 @@ public partial class MyModsViewModel : PageViewModel, IDisposable
     public async Task DeleteModManifest(ObservableModManifest mod) => await DeleteModManifestUiAsync(mod.InnerManifest);
 
     [RelayCommand]
-    public async Task AddModLocally(bool lookForDllFile) => await AddModUiAsync(lookForDllFile);
+    public async Task AddModArchiveLocally() => await AddModUiAsync(false);
+
+    [RelayCommand]
+    public async Task AddModPluginLocally() => await AddModUiAsync(true);
+
     [RelayCommand]
     public async Task OpenGamebananaModSelector()
     {
-        var selectModDialog = _dialogService.GetDialog<ModSelectionDialogViewModel>();
-        selectModDialog.Prepare(_dialogService, _gamebananaApiService, _gameEnvironmentController, _modInstaller);
-        await _dialogService.ShowDialog(selectModDialog);
+        try
+        {
+            var selectModDialog = _dialogService.GetDialog<ModSelectionDialogViewModel>();
+            selectModDialog.Prepare(_dialogService, _gamebananaApiService, _gameEnvironmentController, _modInstaller);
+            await _dialogService.ShowDialog(selectModDialog);
+        }
+        catch (Exception e)
+        {
+            Log.Logger.Error("Failed to open the GameBanana mod selector.\n{Exception}", e);
+        }
+        finally
+        {
+            FillUpAllMods(_profileManager.ActiveProfile?.ModDataFiles);
+        }
     }
 
     [RelayCommand]
@@ -218,6 +233,9 @@ public partial class MyModsViewModel : PageViewModel, IDisposable
     // ---- Data Population ----
     private void FillUpAllMods(IEnumerable<ModManifest>? manifests)
     {
+        CurrentModManifest = null;
+        ManifestInPreview = null;
+
         var list = manifests?.Select(m => new ObservableModManifest(m)).ToList() ?? [];
         ObservableUnchangedMods = new ObservableCollection<ObservableModManifest>(list);
         ResetListVisibleConfigurations();
@@ -301,7 +319,7 @@ public partial class MyModsViewModel : PageViewModel, IDisposable
                 // Get a temporary location for the to-be-generated archive.
                 using var tempDir = _gameEnvironmentController.CreateTempSubdirectory(Log.Logger);
                 archiveToInstall = Path.Combine(tempDir.DirectoryInfo.FullName, 
-                    Path.GetFileNameWithoutExtension(dllFile) + ".bin");
+                    Path.GetFileNameWithoutExtension(dllFile) + ".zip");
 
                 // Now, actually wrap the files in a temporary zip file.
                 if (!await _dialogService.GenerateBooleanLoadingProcess(
@@ -350,32 +368,32 @@ public partial class MyModsViewModel : PageViewModel, IDisposable
 
             if (result is ModInstallationResult installationResult)
             {
-                var installationFailed = !installationResult.Success || installationResult.Metadata == null;
-                // Display security issues if any are present
                 if (installationResult.HasSecurityIssues)
                 {
                     var logContainer =
                         installationResult.SecurityIssues.ToLogContainer("Security Issue", LogType.Warning);
 
-                    // If this wasn't intentional (cancel), show message.
-                    if (!installationFailed)
-                    {
-                        // If security issues are found, don't proceed with installation
-                        await _dialogService.NotifyUser(Constants.WarningDialog,
-                            "The mod you're installing contains potential security issues. The installation has been cancelled.\nTo disable this security measure, check Settings.",
-                            container: logContainer);
-                    }
+                    var securityMessage = installationResult.Cancelled
+                        ? "The mod you're installing contains potential security issues. The installation has been cancelled.\nTo disable this security measure, check Settings."
+                        : $"The mod you're installing contains potential security issues.{(!string.IsNullOrWhiteSpace(installationResult.FailureReason) ? $"\n{installationResult.FailureReason}" : string.Empty)}";
+
+                    await _dialogService.NotifyUser(Constants.WarningDialog, securityMessage,
+                        container: logContainer);
                 }
 
-                // If it fails to be installed, warn first.
-                if (installationFailed)
-                    await _dialogService.NotifyUser(Constants.FailDialog,
-                        "Failed to install the mod!");
+                if (!installationResult.Success || installationResult.Metadata == null)
+                {
+                    var failureMessage = "Failed to install the mod!";
+                    if (!string.IsNullOrWhiteSpace(installationResult.FailureReason))
+                        failureMessage += $"\n{installationResult.FailureReason}";
+
+                    await _dialogService.NotifyUser(Constants.FailDialog, failureMessage);
+                }
                 else
                 {
                     // Fill up afterward.
                     FillUpAllMods(_profileManager.ActiveProfile?.ModDataFiles);
-                    
+
                     // Save profile first.
                     await _dialogService.GenerateBooleanLoadingProcess(
                         null,
@@ -383,10 +401,10 @@ public partial class MyModsViewModel : PageViewModel, IDisposable
                         "Saving Profile",
                         null,
                         (Delegate)_profileManager.SaveActiveProfile);
-                    
+
                     // Then, notify.
                     await _dialogService.NotifyUser(Constants.SuccessDialog,
-                        $"Successfully installed '{installationResult.Metadata?.Name}'!");
+                        $"Successfully installed '{installationResult.Metadata.Name}'!");
                 }
             }
             else
@@ -396,6 +414,8 @@ public partial class MyModsViewModel : PageViewModel, IDisposable
         catch (Exception e)
         {
             Log.Logger.Error("Error during generation of archive for installation!\n{e}", e);
+            await _dialogService.NotifyUser(Constants.FailDialog,
+                "An unexpected error occurred while installing the mod. Check the log for details.");
         }
     }
 
