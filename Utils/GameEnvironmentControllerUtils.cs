@@ -30,12 +30,20 @@ public static class GameEnvironmentControllerUtils
                 throw new ArgumentOutOfRangeException(nameof(paths));
 
             var formedPath = Path.Combine(paths);
-            var absolutePath = Path.GetFullPath(Path.Combine(currentEnvironment.RootPath.BasePath, formedPath));
-            var normalizedRoot = Path.GetFullPath(currentEnvironment.RootPath);
+            var normalizedRoot = Path.GetFullPath(currentEnvironment.RootPath.BasePath)
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var absolutePath = Path.GetFullPath(Path.Combine(normalizedRoot, formedPath));
 
-            return !absolutePath.StartsWith(normalizedRoot, StringComparison.Ordinal)
-                ? throw new UnauthorizedAccessException($"AbsolutePath attempts to leave the RootPath. ({formedPath})")
-                : absolutePath;
+            var comparison = OperatingSystem.IsWindows()
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+            var rootWithSeparator = normalizedRoot + Path.DirectorySeparatorChar;
+
+            if (!absolutePath.Equals(normalizedRoot, comparison) &&
+                !absolutePath.StartsWith(rootWithSeparator, comparison))
+                throw new UnauthorizedAccessException($"AbsolutePath attempts to leave the RootPath. ({formedPath})");
+
+            return absolutePath;
         }
 
         /// <summary>
@@ -64,7 +72,8 @@ public static class GameEnvironmentControllerUtils
                 // If the search is a success, then return true.
                 return true;
             }
-            catch (UnauthorizedAccessException)
+            catch (Exception e) when (e is UnauthorizedAccessException or ArgumentException
+                or NotSupportedException or PathTooLongException)
             {
                 return false;
             }
