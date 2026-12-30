@@ -45,6 +45,7 @@ public sealed class EnvironmentToProfileSaver(
                     metadata.ConfigurationFiles.Add(_controller.SearchRelativePath(config));
 
             var patcherPath = _controller.SearchAbsolutePath(Constants.BepInExFolderName, Constants.PatchersFolder);
+            metadata.PatcherFiles.Clear();
             if (Directory.Exists(patcherPath))
                 foreach (var patcher in Directory.EnumerateFiles(patcherPath, "*.dll", SearchOption.AllDirectories))
                     metadata.PatcherFiles.Add(_controller.SearchRelativePath(patcher));
