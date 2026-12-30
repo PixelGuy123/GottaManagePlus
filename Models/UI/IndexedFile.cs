@@ -7,12 +7,12 @@ namespace GottaManagePlus.Models.UI;
 /// </summary>
 public class IndexedFile
 {
-    // The full collection of paths
     private readonly List<(string FullPath, string FileName)> _collectedPaths = [];
     public const char CharSeparator = '/';
     
     // Cache for IndexedFiles
     private static readonly Dictionary<int, IndexedFile> IdIndexFileCache = [];
+    private static readonly object CacheLock = new();
     
     private IndexedFile(JsonDocument document)
     {
@@ -35,12 +35,9 @@ public class IndexedFile
                 case JsonValueKind.String:
                     // Leaf node: add the file
                     var fileName = element.GetString();
+                    if (string.IsNullOrWhiteSpace(fileName)) break;
                     var fullPath = string.IsNullOrEmpty(currentPath) ? fileName : currentPath + CharSeparator + fileName;
-    
-                    // ONLY collect the path if it contains your special mod folder name
-                    if (fullPath?.Contains(Constants.App_SpecialFolderForMods_Name) == true)
-                        _collectedPaths.Add((fullPath, fileName)!);
-                    
+                    _collectedPaths.Add((fullPath, fileName));
                     break;
 
                 case JsonValueKind.Object:
@@ -77,22 +74,76 @@ public class IndexedFile
     
     // ---- Public ----
     /// <summary>
-    /// Whether the mapping contains the GMP root folder or not.
+    /// All file paths collected from the archive file tree.
     /// </summary>
-    public bool HasGmpRoot => _collectedPaths.Count != 0;
+    public IReadOnlyList<(string FullPath, string FileName)> AllPaths => _collectedPaths;
+
+    /// <summary>
+    /// Whether the archive contains a recognized GMP or standard GottaManagePlus/BepInEx mod layout.
+    /// </summary>
+    public bool HasGmpRoot => _collectedPaths.Any(p => IsRecognizedModPath(p.FullPath));
+
+    private static bool IsRecognizedModPath(string fullPath)
+    {
+        var normalized = fullPath.Replace('\\', '/').TrimStart('/');
+        if (string.IsNullOrEmpty(normalized)) return false;
+
+        var segments = normalized.Split(CharSeparator, StringSplitOptions.RemoveEmptyEntries);
+
+        if (segments.Any(s => s.Equals(Constants.App_SpecialFolderForMods_Name, StringComparison.OrdinalIgnoreCase)))
+            return true;
+
+        for (var i = 0; i < segments.Length - 1; i++)
+        {
+            if (!segments[i].Equals(Constants.BepInExFolderName, StringComparison.OrdinalIgnoreCase)) continue;
+            var isPlugin = segments[i + 1].Equals(Constants.PluginsFolder, StringComparison.OrdinalIgnoreCase);
+            var isPatcher = segments[i + 1].Equals(Constants.PatchersFolder, StringComparison.OrdinalIgnoreCase);
+            if (!isPlugin && !isPatcher) continue;
+            if (segments.Length > i + 2 && normalized.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+
+        if (normalized.Contains("BALDI_Data/StreamingAssets/Modded/", StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        if (normalized.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) &&
+            !normalized.Contains(CharSeparator))
+            return true;
+
+        return false;
+    }
     
     /// <summary>
     /// Finds a file name by the path given.
     /// </summary>
-    /// <param name="paths">The path to be formed.</param>
-    /// <returns>A string containing the full file name.</returns>
-    public string FindFileByName(params string[] paths)
+    /// <param name="paths">
+    /// The path (or prefix) to be formed. When only a single segment is given, it is matched
+    /// as a file name prefix anywhere in the archive.
+    /// </param>
+    /// <returns>The file name if found; otherwise <see langword="null"/>.</returns>
+    public string? FindFileByName(params string[] paths)
     {
-        var fullPath = string.Join(CharSeparator, paths);
+        if (paths.Length == 0) return null;
+
         var fileName = paths[^1];
-        return _collectedPaths.Find(p => 
-            p.FullPath.Equals(fullPath, StringComparison.OrdinalIgnoreCase) &&
-            p.FileName.StartsWith(fileName, StringComparison.OrdinalIgnoreCase)).FileName;
+        var directory = paths.Length > 1
+            ? string.Join(CharSeparator, paths[..^1]).Replace('\\', '/').Trim('/')
+            : null;
+
+        foreach (var (fullPath, collectedFileName) in _collectedPaths)
+        {
+            if (!collectedFileName.StartsWith(fileName, StringComparison.OrdinalIgnoreCase)) continue;
+            if (string.IsNullOrEmpty(directory)) return collectedFileName;
+
+            var full = fullPath.Replace('\\', '/');
+            var lastSlash = full.LastIndexOf(CharSeparator);
+            var actualDirectory = lastSlash > 0 ? full[..lastSlash] : string.Empty;
+            if (actualDirectory.Equals(directory, StringComparison.OrdinalIgnoreCase) ||
+                actualDirectory.EndsWith(CharSeparator + directory, StringComparison.OrdinalIgnoreCase))
+                return collectedFileName;
+        }
+
+        return null;
     }
 
     // ---- Public Constructor ----
@@ -110,15 +161,18 @@ public class IndexedFile
             throw new ArgumentOutOfRangeException(nameof(document),
                 "Document does not contain an identifiable number.");
 
+        var idValue = id.GetInt32();
+
         // Try to get from cache the indexed file.
-        if (IdIndexFileCache.TryGetValue(id.GetInt32(), out var indexedFile)) return indexedFile;
+        lock (CacheLock)
+        {
+            if (IdIndexFileCache.TryGetValue(idValue, out var indexedFile)) return indexedFile;
 
-        // Create a new instance from the document.
-        indexedFile = new IndexedFile(document);
+            indexedFile = new IndexedFile(document);
 
-        // Cache it with the ID.
-        IdIndexFileCache[id.GetInt32()] = indexedFile;
+            IdIndexFileCache[idValue] = indexedFile;
 
-        return indexedFile;
+            return indexedFile;
+        }
     }
 }
