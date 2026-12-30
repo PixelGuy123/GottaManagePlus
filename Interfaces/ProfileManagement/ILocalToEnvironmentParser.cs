@@ -8,5 +8,6 @@ public interface ILocalToEnvironmentParser
     Task<bool> ExtractProfileToEnvironmentAsync(
         ProfileMetadata metadata,
         IProgress<ProgressReport>? progress,
-        CancellationToken cancellationToken = default);
+        CancellationToken cancellationToken = default,
+        ProfileMetadata? previousProfile = null);
 }

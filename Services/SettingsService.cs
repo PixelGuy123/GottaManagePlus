@@ -82,10 +82,10 @@ public sealed class SettingsService
         {
             "Light" => ThemeVariant.Light,
             "Dark" => ThemeVariant.Dark,
-            _ => ThemeVariant.Default
+            _ => ThemeVariant.Default // "System Default" / "Default" / unknown
         };
         
-        _logger.Information("Theme set to {Theme} on startup", theme);
+        _logger.Information("Theme set to {Theme}", theme);
     }
 
     /// <summary>
@@ -94,13 +94,15 @@ public sealed class SettingsService
     public void Update(Action<AppSettings> mutate)
     {
         ArgumentNullException.ThrowIfNull(mutate);
-     
-        Dispatcher.UIThread.Post(() =>
+
+        // Mutate synchronously so that any subsequent save/read observes the change
+        // immediately (posting to the dispatcher caused races with SaveAsync).
+        lock (_appSettings)
         {
             mutate(_appSettings);
             ApplyConstraints(_appSettings);
             _logger.Debug("Settings updated in memory");
-        });
+        }
     }
 
     /// <summary>
@@ -113,11 +115,20 @@ public sealed class SettingsService
         try
         {
             _logger.Information("Saving settings to {FilePath}", _filePath);
-            var json = JsonSerializer.Serialize(_appSettings, AppSettingsContext.Default.AppSettings);
+            string json;
+            lock (_appSettings)
+            {
+                json = JsonSerializer.Serialize(_appSettings, AppSettingsContext.Default.AppSettings);
+            }
 
-            // write to temp file, then replace
+            var directory = Path.GetDirectoryName(_filePath);
+            if (!string.IsNullOrEmpty(directory))
+                Directory.CreateDirectory(directory);
+
+            // write to temp file, then atomically move it into place. File.Move with
+            // overwrite works even when the destination does not exist yet (first run).
             await File.WriteAllTextAsync(tempPath, json);
-            File.Replace(tempPath, _filePath, null);
+            File.Move(tempPath, _filePath, overwrite: true);
 
             _logger.Information("Settings successfully saved");
             return true;
@@ -130,8 +141,15 @@ public sealed class SettingsService
         finally
         {
             // Deletes tempPath if available
-            if (File.Exists(tempPath))
-                File.Delete(tempPath);
+            try
+            {
+                if (File.Exists(tempPath))
+                    File.Delete(tempPath);
+            }
+            catch
+            {
+                // suppress cleanup failures
+            }
         }
     }
 }
