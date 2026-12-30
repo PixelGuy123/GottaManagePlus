@@ -7,7 +7,7 @@ public class AppSettings
 {
     public string BaldiPlusExecutablePath { get; set; } = string.Empty;
     public string CurrentProfileSet { get; set; } = string.Empty;
-    public int NumberOfRowsPerMod { get; set; } = 4;
+    public int NumberOfRowsPerMod { get; set; } = 6;
     public string Theme { get; set; } = "Dark";
     public bool CancelOnSecurityIssues { get; set; } = false;
 
