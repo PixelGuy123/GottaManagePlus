@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using Avalonia.Threading;
 using GottaManagePlus.Interfaces;
 using GottaManagePlus.ViewModels;
 
@@ -44,25 +45,27 @@ public sealed class DialogService
         if (_dialogProvider == null)
             throw new InvalidOperationException("DialogProvider has not been registered yet.");
 
-        // Atomically push the dialog and set the provider
-        lock (_stackLock)
+        await RunOnUiThreadAsync(() =>
         {
-            _dialogStack.Push(dialogViewModel);
-            _dialogProvider.Dialog = dialogViewModel;
-        }
+            lock (_stackLock)
+            {
+                _dialogStack.Push(dialogViewModel);
+                _dialogProvider!.Dialog = dialogViewModel;
+            }
+
+            dialogViewModel.Show();
+        });
 
         try
         {
             var result = true;
-            // Show the dialog (this will set IsDialogOpen and reset the TCS if needed)
-            dialogViewModel.Show();
 
             // Invoke optional async callback (e.g., for data loading) – but we still await close
             if (onShowAction != null)
                 result = await onShowAction(dialogViewModel).ConfigureAwait(false);
 
             // Wait for the dialog to be closed (or canceled)
-            await using (cancellationToken.Register(dialogViewModel.Close))
+            await using (cancellationToken.Register(() => RunOnUiThread(CloseDialog)))
             {
                 await dialogViewModel.WaitAsync().ConfigureAwait(false);
             }
@@ -75,16 +78,41 @@ public sealed class DialogService
         }
         finally
         {
-            // Atomically pop and restore the previous dialog
-            lock (_stackLock)
+            await RunOnUiThreadAsync(() =>
             {
-                // Ensure we pop the correct dialog (it should be on top)
-                if (_dialogStack.Count > 0 && _dialogStack.Peek() == dialogViewModel)
+                lock (_stackLock)
                 {
-                    _dialogStack.Pop();
-                    _dialogProvider.Dialog = _dialogStack.Count > 0 ? _dialogStack.Peek() : null;
+                    if (_dialogStack.Count > 0 && _dialogStack.Peek() == dialogViewModel)
+                    {
+                        _dialogStack.Pop();
+                        _dialogProvider!.Dialog = _dialogStack.Count > 0 ? _dialogStack.Peek() : null;
+                    }
                 }
-            }
+            });
         }
+
+        void CloseDialog()
+        {
+            dialogViewModel.Close();
+        }
+    }
+
+    private static void RunOnUiThread(Action action)
+    {
+        if (Dispatcher.UIThread.CheckAccess())
+            action();
+        else
+            Dispatcher.UIThread.Post(action);
+    }
+
+    private static async Task RunOnUiThreadAsync(Action action)
+    {
+        if (Dispatcher.UIThread.CheckAccess())
+        {
+            action();
+            return;
+        }
+
+        await Dispatcher.UIThread.InvokeAsync(action);
     }
 }
