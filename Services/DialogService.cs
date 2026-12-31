@@ -97,6 +97,7 @@ public sealed class DialogService
         }
     }
 
+    // TODO: Move these methods into their own Utils class `AvaloniaThreadingUtils`
     private static void RunOnUiThread(Action action)
     {
         if (Dispatcher.UIThread.CheckAccess())
