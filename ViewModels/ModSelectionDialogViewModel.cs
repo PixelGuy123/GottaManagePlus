@@ -304,9 +304,6 @@ public partial class ModSelectionDialogViewModel : DialogViewModel
                 DialogServiceUtils.QuestionAnswerType.ProceedOrCancel,
                 previewLogContainer))
         {
-            // Close since it won't be open anymore.
-            Close();
-            
             // Create a shared log container for the installation process.
             var installationLogContainer = new LogContainer();
 
@@ -333,6 +330,11 @@ public partial class ModSelectionDialogViewModel : DialogViewModel
                 "Installation Completed",
                 postInstallationMsg,
                 container: installationLogContainer);
+
+            foreach (var mod in EnqueuedModsToInstall.Keys)
+                mod.IsSelected = false;
+            EnqueuedModsToInstall.Clear();
+            Close();
         }
     }
 
@@ -465,8 +467,7 @@ public partial class ModSelectionDialogViewModel : DialogViewModel
                     continue;
                 }
 
-                var modItem = await record.ToModItem(_gamebananaApiService, _gameEnvironmentController,
-                    _cancellationTokenForClosing.Token);
+                var modItem = task.Result;
                 if (allModsMirror.Contains(modItem)) continue;
 
 #if RELEASE
@@ -488,6 +489,7 @@ public partial class ModSelectionDialogViewModel : DialogViewModel
             // If the result failed, show the error.
             if (result.IsFailure)
             {
+                _incrementalPageCounter--;
                 Log.Logger.Error("{error}", result.Error);
                 LoadingErrorText = result.Error;
                 return;
@@ -634,8 +636,7 @@ public partial class ModSelectionDialogViewModel : DialogViewModel
 
         foreach (var (mod, file) in modsToInstall)
         {
-            // Create a LoadingDialogViewModel for this specific mod.
-            var loadingVm = _dialogService.GetDialog<LoadingDialogViewModel>();
+            var loadingVm = new LoadingDialogViewModel();
 
             // Prepare the loading dialog with a title, status, and a delegate that installs the mod.
             // The delegate must accept IProgress<ProgressReport> and CancellationToken.
@@ -684,9 +685,14 @@ public partial class ModSelectionDialogViewModel : DialogViewModel
                             
                             if (!installResult.Success)
                             {
+                                var reason = !string.IsNullOrWhiteSpace(installResult.FailureReason)
+                                    ? installResult.FailureReason
+                                    : installResult.Cancelled
+                                        ? "The installation was cancelled."
+                                        : "Check logs!";
                                 logContainer.AddError(
                                     $"Failed to install {mod.Name}!",
-                                    "Check logs!");
+                                    reason);
                                 return false;
                             }
 

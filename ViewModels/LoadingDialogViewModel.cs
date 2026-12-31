@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Reflection;
+using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using GottaManagePlus.Interfaces;
@@ -119,18 +120,42 @@ public partial class LoadingDialogViewModel : DialogViewModel
                 // Check for the boolean result
                 case Task<bool> boolTask:
                 {
-                    var success = await boolTask;
+                    var success = await boolTask.ConfigureAwait(false);
                     cancellationDone = _cts.IsCancellationRequested;
-                    return success && !cancellationDone;
+                    var taskSucceeded = success && !cancellationDone;
+                    Result = taskSucceeded;
+                    return taskSucceeded;
                 }
                 
-                // Check for a default task
                 case Task task:
-                    await task;
+                {
+                    await task.ConfigureAwait(false);
                     cancellationDone = _cts.IsCancellationRequested;
+                    var taskType = task.GetType();
+                    if (taskType.IsGenericType && taskType.GetGenericTypeDefinition() == typeof(Task<>))
+                    {
+                        object? taskValue = null;
+                        try
+                        {
+                            taskValue = taskType.GetProperty(nameof(Task<int>.Result))?.GetValue(task);
+                        }
+                        catch (Exception resultEx)
+                        {
+                            Log.Logger.Warning(resultEx, "Failed to read the result of the loading task.");
+                        }
+
+                        Result = taskValue;
+                        return taskValue is not null && !cancellationDone;
+                    }
                     return !cancellationDone;
+                }
                 default:
-                    return true;
+                    Result = result;
+                    if (result is bool syncResult)
+                        return syncResult;
+                    if (_loadingDelegate.Method.ReturnType == typeof(void))
+                        return true;
+                    return result is not null;
             }
         }
         catch (TargetInvocationException ex) when (ex.InnerException is OperationCanceledException)
@@ -146,8 +171,11 @@ public partial class LoadingDialogViewModel : DialogViewModel
         {
             if (Progress != null)
                 Progress.ProgressChanged -= OnProgressChanged;
-            
-            Close();
+
+            if (Dispatcher.UIThread.CheckAccess())
+                Close();
+            else
+                Dispatcher.UIThread.Post(Close);
         }
     }
 
