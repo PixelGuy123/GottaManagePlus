@@ -6,6 +6,7 @@ using GottaManagePlus.Interfaces;
 using GottaManagePlus.Services;
 using System.Collections.ObjectModel;
 using Avalonia.Threading;
+using GottaManagePlus.Interfaces.GameEnvironment;
 using GottaManagePlus.Interfaces.ProfileManagement;
 using GottaManagePlus.Models;
 using GottaManagePlus.Models.GameEnvironments;
@@ -32,8 +33,8 @@ public partial class MainWindowViewModel : ViewModelBase, IDialogProvider
     private readonly FilePicker _filePicker = null!;
     private readonly DirectoryLauncher _directoryLauncher = null!;
     private readonly ProfileRepository _profileRepository = null!;
-    private readonly BepInExInstaller _bepInExInstaller = null!;
-    private readonly GameLaunchService _gameLaunchService = null!;
+    private readonly IBepInExInstaller _bepInExInstaller = null!;
+    private readonly IGameLaunchService _gameLaunchService = null!;
 
 
     // Observable Properties
@@ -121,8 +122,8 @@ public partial class MainWindowViewModel : ViewModelBase, IDialogProvider
         IProfileCloner profileCloner,
         FilePicker filePicker,
         DirectoryLauncher directoryLauncher,
-        BepInExInstaller bepInExInstaller,
-        GameLaunchService gameLaunchService)
+        IBepInExInstaller bepInExInstaller,
+        IGameLaunchService gameLaunchService)
     {
         _pageFactory = pageFactory;
         _dialogService = dialogService;
@@ -249,7 +250,7 @@ public partial class MainWindowViewModel : ViewModelBase, IDialogProvider
             return;
         }
 
-        if (!_bepInExInstaller.IsInstalled(environment))
+        if (!_gameEnvironmentController.IsModLoaderInstalled)
         {
             var installed = await _dialogService.GenerateBooleanLoadingProcess(
                 $"Failed to install BepInEx automatically.\nCheck your internet connection and try again.\nIf this issue persists, try:\n{Constants.CommonIssuesSolution}",

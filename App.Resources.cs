@@ -62,6 +62,7 @@ public static class Constants
     public const string ModManifestDefaultFileName = "manifest.json";
     public const string ModSupportForGameVersionPreviewFilePrefixName = "supVer_";
     public const string BepInExFolderName = "BepInEx";
+    public const string BepInExLauncherScriptName = "run_bepinex.sh";
     public const string PluginDisabledExtension = "disabled";
     
     // BepInEx subdirectories

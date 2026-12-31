@@ -2,6 +2,7 @@ using System.IO.Compression;
 using System.Net.Http;
 using GottaManagePlus.Interfaces.GameEnvironment;
 using GottaManagePlus.Models;
+using GottaManagePlus.Models.System;
 using GottaManagePlus.Utils;
 using Serilog;
 
@@ -9,9 +10,9 @@ namespace GottaManagePlus.Services.GameEnvironmentServices;
 
 /// <summary>
 /// Downloads and installs the official BepInEx 5 release into a Baldi's Basics Plus
-/// game environment, and reports whether it is already present.
+/// game environment.
 /// </summary>
-public sealed class BepInExInstaller
+public sealed class BepInExInstaller : IBepInExInstaller
 {
     public const string ClientName = "BepInEx";
     public const string BepInExVersion = "5.4.23.6";
@@ -21,11 +22,19 @@ public sealed class BepInExInstaller
 
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly ILogger _logger;
+    private readonly GameEnvironmentController _controller;
+    private readonly IModLoaderInstallation _modLoaderInstallation;
 
-    public BepInExInstaller(IHttpClientFactory httpClientFactory, ILogger logger)
+    public BepInExInstaller(
+        IHttpClientFactory httpClientFactory,
+        ILogger logger,
+        GameEnvironmentController controller,
+        IModLoaderInstallation modLoaderInstallation)
     {
         _httpClientFactory = httpClientFactory;
         _logger = logger;
+        _controller = controller;
+        _modLoaderInstallation = modLoaderInstallation;
     }
 
     /// <summary>
@@ -45,40 +54,6 @@ public sealed class BepInExInstaller
     public static string GetDownloadUrl() => $"{ReleaseBaseUrl}/{GetArchiveFileName()}";
 
     /// <summary>
-    /// Checks whether BepInEx appears to be installed in the environment's game folder.
-    /// </summary>
-    public bool IsInstalled(IGameEnvironment? environment)
-    {
-        if (environment == null) return false;
-
-        try
-        {
-            var root = Path.GetFullPath(environment.RootPath.BasePath);
-            var core = Path.Combine(root, Constants.BepInExFolderName, "core");
-            if (!Directory.Exists(core)) return false;
-            if (!File.Exists(Path.Combine(core, "BepInEx.Preloader.dll"))) return false;
-
-            if (OperatingSystem.IsWindows())
-                return File.Exists(Path.Combine(root, "winhttp.dll"));
-
-            if (OperatingSystem.IsMacOS())
-                return File.Exists(Path.Combine(root, "libdoorstop.dylib")) &&
-                       File.Exists(Path.Combine(root, "run_bepinex.sh"));
-
-            if (OperatingSystem.IsLinux())
-                return File.Exists(Path.Combine(root, "libdoorstop.so")) &&
-                       File.Exists(Path.Combine(root, "run_bepinex.sh"));
-
-            return false;
-        }
-        catch (Exception e)
-        {
-            _logger.Warning(e, "Failed to verify BepInEx installation.");
-            return false;
-        }
-    }
-
-    /// <summary>
     /// Downloads the official BepInEx archive for the current platform and extracts it
     /// into the game's root folder. Creates the standard plugins/config/patchers folders.
     /// </summary>
@@ -94,7 +69,8 @@ public sealed class BepInExInstaller
             return false;
         }
 
-        string? tempRoot = null;
+        TemporaryDirectoryInfo? tempDirectory = null;
+        string? archivePath = null;
         try
         {
             var rootPath = Path.GetFullPath(environment.RootPath.BasePath);
@@ -107,10 +83,8 @@ public sealed class BepInExInstaller
             var archiveName = GetArchiveFileName();
             var downloadUrl = GetDownloadUrl();
 
-            tempRoot = Path.Combine(rootPath, Constants.App_RootFolder, Constants.App_TemporaryFolder,
-                "bepinex_" + Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(tempRoot);
-            var archivePath = Path.Combine(tempRoot, archiveName);
+            tempDirectory = _controller.CreateTempSubdirectory(_logger);
+            archivePath = Path.Combine(tempDirectory.DirectoryInfo.FullName, archiveName);
 
             progress?.Report(new ProgressReport("Installing BepInEx",
                 $"Downloading {archiveName}..."));
@@ -190,7 +164,7 @@ public sealed class BepInExInstaller
 
             if (!OperatingSystem.IsWindows())
             {
-                var scriptPath = Path.Combine(rootPath, "run_bepinex.sh");
+                var scriptPath = Path.Combine(rootPath, Constants.BepInExLauncherScriptName);
                 if (File.Exists(scriptPath))
                 {
                     try
@@ -202,7 +176,8 @@ public sealed class BepInExInstaller
                     }
                     catch (Exception e)
                     {
-                        _logger.Warning(e, "Failed to mark run_bepinex.sh as executable.");
+                        _logger.Warning(e, "Failed to mark {Script} as executable.",
+                            Constants.BepInExLauncherScriptName);
                     }
                 }
             }
@@ -226,7 +201,7 @@ public sealed class BepInExInstaller
                 }
             }
 
-            if (!IsInstalled(environment))
+            if (!_modLoaderInstallation.IsInstalled(environment))
             {
                 _logger.Warning("BepInEx extraction finished but the installation could not be verified.");
                 return false;
@@ -249,16 +224,14 @@ public sealed class BepInExInstaller
         }
         finally
         {
-            if (tempRoot != null)
+            try
             {
-                try
-                {
-                    if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, true);
-                }
-                catch
-                {
-                }
+                if (archivePath != null && File.Exists(archivePath)) File.Delete(archivePath);
             }
+            catch
+            {
+            }
+            tempDirectory?.Dispose();
         }
     }
 }

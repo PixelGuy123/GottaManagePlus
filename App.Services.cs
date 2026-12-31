@@ -43,6 +43,7 @@ public partial class App
         
         // Game Environment Setup
         collection.AddSingleton<IGameEnvironmentFactory, PlusEnvironmentFactory>();
+        collection.AddSingleton<IModLoaderInstallation, ModLoaderInstallation>();
         collection.AddSingleton<GameEnvironmentController>();
         
         // IO Services that need TopLevel Access
@@ -54,8 +55,8 @@ public partial class App
         // Application Service
         collection.AddSingleton<ApplicationManager>();
 
-        collection.AddSingleton<BepInExInstaller>();
-        collection.AddSingleton<GameLaunchService>();
+        collection.AddSingleton<IBepInExInstaller, BepInExInstaller>();
+        collection.AddSingleton<IGameLaunchService, GameLaunchService>();
         
         // Logging Setup
         Log.Logger = new LoggerConfiguration()

@@ -11,10 +11,10 @@ namespace GottaManagePlus.Services.GameEnvironmentServices;
 /// Launches the game executables for the active environment, going through BepInEx
 /// (UnityDoorstop) when required.
 /// </summary>
-public sealed class GameLaunchService(ILogger logger, BepInExInstaller bepInExInstaller)
+public sealed class GameLaunchService(ILogger logger, IModLoaderInstallation modLoaderInstallation) : IGameLaunchService
 {
     private readonly ILogger _logger = logger;
-    private readonly BepInExInstaller _bepInExInstaller = bepInExInstaller;
+    private readonly IModLoaderInstallation _modLoaderInstallation = modLoaderInstallation;
 
     /// <summary>
     /// Launches the game for the provided environment.
@@ -58,12 +58,12 @@ public sealed class GameLaunchService(ILogger logger, BepInExInstaller bepInExIn
                 if (!executableExists)
                     return Result.Failure($"The game executable '{executablePath}' was not found.");
 
-                if (!_bepInExInstaller.IsInstalled(environment))
+                if (!_modLoaderInstallation.IsInstalled(environment))
                     return Result.Failure("BepInEx is not installed. Install BepInEx before launching the game.");
 
-                var scriptPath = Path.Combine(rootPath, "run_bepinex.sh");
+                var scriptPath = Path.Combine(rootPath, Constants.BepInExLauncherScriptName);
                 if (!File.Exists(scriptPath))
-                    return Result.Failure("The BepInEx launcher script 'run_bepinex.sh' was not found.");
+                    return Result.Failure($"The BepInEx launcher script '{Constants.BepInExLauncherScriptName}' was not found.");
 
                 if (!TryConfigureBepInExScript(scriptPath, Path.GetFileName(executablePath), out var scriptError))
                     return Result.Failure(scriptError!);
@@ -92,7 +92,7 @@ public sealed class GameLaunchService(ILogger logger, BepInExInstaller bepInExIn
     }
 
     /// <summary>
-    /// Writes the executable name into BepInEx's run_bepinex.sh script and ensures it is executable.
+    /// Writes the executable name into BepInEx's launcher script and ensures it is executable.
     /// </summary>
     public bool TryConfigureBepInExScript(string scriptPath, string executableName, out string? error)
     {
