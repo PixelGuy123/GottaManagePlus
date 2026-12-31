@@ -2,6 +2,7 @@ using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
 using GottaManagePlus.Factories;
 using GottaManagePlus.Interfaces.GameEnvironment;
+using GottaManagePlus.Interfaces.ModManagement;
 using GottaManagePlus.Interfaces.ProfileManagement;
 using GottaManagePlus.Models;
 using GottaManagePlus.Services;
@@ -119,6 +120,7 @@ public partial class App
         collection.AddScoped<ResourceInstaller>();
         collection.AddScoped<SecurityScanner>();
         collection.AddScoped<ModArchiveExtractor>();
+        collection.AddScoped<IManifestGenerator, StandardLayoutManifestGenerator>();
         collection.AddScoped<ManifestLoader>();
         collection.AddScoped<ModActivator>();
     }

@@ -1,5 +1,4 @@
 using GottaManagePlus.Models;
-using GottaManagePlus.Models.Exceptions;
 using GottaManagePlus.Models.System;
 using GottaManagePlus.Services.GameEnvironmentServices;
 using GottaManagePlus.Utils;
@@ -29,17 +28,32 @@ public sealed class ModArchiveExtractor(ILogger logger)
     {
         // 1. Get a temporary directory to actually extract the archive.
         _logger.Information("Extractor - Creating sub directory...");
-        var temporaryDirectory =
-            controller.CreateTempSubdirectory(_logger);
+        var temporaryDirectory = controller.CreateTempSubdirectory(_logger);
         try
         {
+            var tempRoot = temporaryDirectory.DirectoryInfo.FullName;
             _logger.Information("Extractor - Subdirectory created at '{TemporaryDirectoryFullName}'.",
-                temporaryDirectory.DirectoryInfo.FullName);
+                tempRoot);
+
+            if (!File.Exists(archivePath))
+            {
+                _logger.Warning("Extractor - Archive does not exist: '{ArchivePath}'", archivePath);
+                temporaryDirectory.Dispose();
+                return null;
+            }
 
             // 2. Extract everything to that temporary directory.
             _logger.Information("Extractor - Extracting archive to directory...");
             using var archiveExtractor = ArchiveFactory.OpenArchive(archivePath);
-            foreach (var entry in archiveExtractor.Entries)
+            var entries = archiveExtractor.Entries.ToList();
+
+            foreach (var entry in entries)
+            {
+                if (string.IsNullOrEmpty(entry.Key)) continue;
+                _ = ArchiveSafetyUtils.GetSafeEntryPath(tempRoot, entry.Key);
+            }
+
+            foreach (var entry in entries)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 // If null, skip
@@ -52,36 +66,63 @@ public sealed class ModArchiveExtractor(ILogger logger)
                 _logger.Information("Extractor - Extracting '{EntryKey}' to directory...", entry.Key);
 
                 // Writes the asset into the storage
-                await entry.WriteToDirectoryAsync(temporaryDirectory.DirectoryInfo.FullName, cancellationToken: cancellationToken);
+                await entry.WriteToDirectoryAsync(tempRoot, new SharpCompress.Common.ExtractionOptions
+                {
+                    ExtractFullPath = true,
+                    Overwrite = true
+                }, cancellationToken);
             }
             
-            // 3. After extraction, scan the directory tree to move all
-            // files adjacent to .gmp upwards to the root temporary directory.
             string? gmpParent = null;
-            var pivotIsFar = false; // whether .gmp is far from the root or not
             Queue<string> directories = [];
-            directories.Enqueue(temporaryDirectory.DirectoryInfo.FullName);
+            directories.Enqueue(tempRoot);
             while (gmpParent == null && directories.Count != 0)
             {
                 var dequeuedDir = directories.Dequeue();
                 foreach (var dir in Directory.EnumerateDirectories(dequeuedDir))
                 {
-                    if (Path.GetFileName(dir) == Constants.App_SpecialFolderForMods_Name)
+                    if (Path.GetFileName(dir).Equals(Constants.App_SpecialFolderForMods_Name, StringComparison.OrdinalIgnoreCase))
                     {
                         _logger.Information("Extractor - Localized GMP in parent folder '{parent}'.", dequeuedDir);
                         gmpParent = dequeuedDir;
-                        pivotIsFar = dequeuedDir != temporaryDirectory.DirectoryInfo.FullName;
                         break;
                     }
                     directories.Enqueue(dir);
                 }
             }
 
-            // If a pivot is found, move it, alongside everything, to the temporary directory.
-            if (pivotIsFar && gmpParent != null)
+            if (gmpParent != null && !PathsEqual(gmpParent, tempRoot))
             {
-                var gmpRootDir = new DirectoryInfo(gmpParent);
-                gmpRootDir.MoveInnerContentTo(temporaryDirectory.DirectoryInfo.FullName, _logger);
+                _logger.Information("Extractor - Moving GMP root '{gmpRoot}' content to temporary root.", gmpParent);
+                new DirectoryInfo(gmpParent).MoveInnerContentTo(tempRoot, _logger);
+            }
+
+            DeleteEmptyDirectories(tempRoot);
+
+            if (gmpParent == null)
+            {
+                var explicitModDir = Directory.EnumerateDirectories(tempRoot)
+                    .FirstOrDefault(d => IsNamedModWrapper(d) && ContainsLayoutMarker(d, 0));
+                if (explicitModDir != null)
+                {
+                    _logger.Information("Extractor - Moving explicit mod wrapper '{Wrapper}' content to temporary root.", explicitModDir);
+                    new DirectoryInfo(explicitModDir).MoveInnerContentTo(tempRoot, _logger);
+                    DeleteEmptyDirectories(tempRoot);
+                }
+            }
+
+            for (var depth = 0; depth < 5; depth++)
+            {
+                var topDirs = Directory.GetDirectories(tempRoot);
+                var topFiles = Directory.GetFiles(tempRoot);
+                if (topDirs.Length != 1 || topFiles.Length != 0) break;
+
+                var soleDir = topDirs[0];
+                if (!ShouldUnwrapWrapper(soleDir)) break;
+
+                _logger.Information("Extractor - Unwrapping wrapper folder '{Wrapper}'.", Path.GetFileName(soleDir));
+                new DirectoryInfo(soleDir).MoveInnerContentTo(tempRoot, _logger);
+                DeleteEmptyDirectories(tempRoot);
             }
 
             _logger.Information("Extractor - Successfully extracted the assets!");
@@ -93,5 +134,89 @@ public sealed class ModArchiveExtractor(ILogger logger)
             temporaryDirectory.Dispose();
             return null;
         }
+    }
+
+    private static bool PathsEqual(string a, string b) =>
+        string.Equals(Path.GetFullPath(a).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+            Path.GetFullPath(b).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+            OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+
+    /// <summary>
+    /// Removes all empty directories inside <paramref name="rootPath"/> (bottom-up), keeping the root itself.
+    /// </summary>
+    private static void DeleteEmptyDirectories(string rootPath)
+    {
+        try
+        {
+            foreach (var dir in Directory.EnumerateDirectories(rootPath, "*", SearchOption.AllDirectories)
+                         .OrderByDescending(d => d.Length))
+            {
+                if (!Directory.EnumerateFileSystemEntries(dir).Any())
+                    Directory.Delete(dir);
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    /// <summary>
+    /// Determines whether a sole top-level folder is merely a wrapper around a recognized
+    /// BepInEx / Baldi's Basics Plus mod layout.
+    /// </summary>
+    private static bool IsNamedModWrapper(string directoryPath)
+    {
+        var name = Path.GetFileName(directoryPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+        return name.Equals("Mod", StringComparison.OrdinalIgnoreCase) ||
+               name.Equals("Mods", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool ShouldUnwrapWrapper(string directoryPath)
+    {
+        var name = Path.GetFileName(directoryPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+
+        if (name.Equals(Constants.BepInExFolderName, StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("BALDI_Data", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals(Constants.App_SpecialFolderForMods_Name, StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        if (name.Equals("Mod", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("Mods", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("plugins", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("Plugins", StringComparison.OrdinalIgnoreCase))
+            return Directory.EnumerateFiles(directoryPath, "*", SearchOption.AllDirectories).Any();
+
+        if (ContainsLayoutMarker(directoryPath, 0))
+            return true;
+
+        return false;
+    }
+
+    private static bool ContainsLayoutMarker(string directoryPath, int depth)
+    {
+        if (depth > 4) return false;
+        try
+        {
+            foreach (var dir in Directory.EnumerateDirectories(directoryPath))
+            {
+                var name = Path.GetFileName(dir);
+                if (name.Equals(Constants.BepInExFolderName, StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("BALDI_Data", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals(Constants.App_SpecialFolderForMods_Name, StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("Mod", StringComparison.OrdinalIgnoreCase))
+                    return true;
+
+                if (ContainsLayoutMarker(dir, depth + 1))
+                    return true;
+            }
+
+            if (Directory.EnumerateFiles(directoryPath, "*.dll", SearchOption.TopDirectoryOnly).Any())
+                return true;
+        }
+        catch
+        {
+        }
+
+        return false;
     }
 }
