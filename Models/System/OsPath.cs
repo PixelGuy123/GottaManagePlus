@@ -111,7 +111,7 @@ public readonly partial struct OsPath : IEquatable<OsPath>
         {
             throw new ArgumentException("Network/UNC paths are not supported.", nameof(path));
         }
-        
+
         if (!OperatingSystem.IsWindows())
         {
             // Revert the Windows pattern if it happens to be one.
@@ -123,18 +123,12 @@ public readonly partial struct OsPath : IEquatable<OsPath>
             return path;
         }
 
-
         path = path.Replace('/', windowsSpecialSeparator);
 
-        if (usesSpecialLongPathPrefix)
+        if (usesSpecialLongPathPrefix || !Path.IsPathFullyQualified(path))
             return path;
 
-        if (!Path.IsPathFullyQualified(path))
-            return path;
-
-        if (usesSpecialNetworkPrefix)
-            return @"\\?\UNC\" + path[2..];
-
+        // e.g. "\\?\C:\Plugin\subdir\MyPlugin.dll"
         return longPathPrefix + path;
     }
 }
