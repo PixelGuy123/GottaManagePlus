@@ -13,7 +13,7 @@ public static class ModManifestUtils
 {
     // Cache for thumbnail images
     private static readonly Dictionary<string, Bitmap> BitmapThumbnailCache = [];
-    
+
     // Enum for a planed ModManifest's assets
     public enum AssetType
     {
@@ -56,14 +56,17 @@ public static class ModManifestUtils
         /// <returns>A path of the file if it exists; otherwise, null.</returns>
         public string? DetermineImageThroughCheck()
         {
-            var path = Path.GetDirectoryName(metadata.Path);
-            if (string.IsNullOrEmpty(path)) return null;
-        
-            if (File.Exists(Path.Combine(path, "thumbnail.png")))
-                return (string)Path.Combine(path, "thumbnail.png");
-            if (File.Exists(Path.Combine(path, "thumbnail.bmp")))
-                return (string)Path.Combine(path, "thumbnail.bmp");
-            return File.Exists(Path.Combine(path, "thumbnail.jpg")) ? Path.Combine(path, "thumbnail.jpg") : null;
+            var directoryPath = Path.GetDirectoryName(metadata.Path);
+            if (string.IsNullOrEmpty(directoryPath)) return null;
+
+            foreach (var candidateName in Constants.App_AllowedThumbnailExtensions)
+            {
+                var potentialCandidatePath = Path.Combine(directoryPath, candidateName);
+                if (File.Exists(potentialCandidatePath))
+                    return potentialCandidatePath;
+            }
+
+            return null;
         }
     }
 
@@ -77,7 +80,7 @@ public static class ModManifestUtils
         /// <returns>A <see cref="string"/> with the proper path to the Plugins folder.</returns>
         public string GetPluginDirectoryFromManifest(GameEnvironmentController controller) =>
             controller.SearchAbsolutePath(Constants.BepInExFolderName, Constants.PluginsFolder, manifest.ToString());
-        
+
         /// <summary>
         /// Gets the absolute file system path where the mod's metadata file should be stored.
         /// </summary>
@@ -102,7 +105,7 @@ public static class ModManifestUtils
             var max = manifest.Plugins.Count * 3 + manifest.Patchers.Count + manifest.Assets.Count;
             var array = new (AssetType, DestinedAsset)[max];
             var index = 0;
-        
+
             // Plugins retrieval
             foreach (var plugin in manifest.Plugins)
             {
@@ -123,15 +126,15 @@ public static class ModManifestUtils
                 {
                     LocalPath = Path.Combine(relativeBasePath, GetPathFromPlugin(".pdb")),
                 });
-            
+
                 continue;
 
                 string GetPathFromPlugin(string newExtension) =>
                     !string.IsNullOrEmpty(directoryName)
-                        ? (string)Path.Combine(directoryName, Path.GetFileNameWithoutExtension(plugin) + newExtension) : 
+                        ? (string)Path.Combine(directoryName, Path.GetFileNameWithoutExtension(plugin) + newExtension) :
                         Path.GetFileNameWithoutExtension(plugin) + newExtension;
             }
-        
+
             // Patchers retrieval
             foreach (var patcher in manifest.Patchers)
             {
@@ -146,7 +149,7 @@ public static class ModManifestUtils
             foreach (var asset in manifest.Assets)
                 array[index++] = (AssetType.Asset, new DestinedAsset
                 {
-                    LocalPath = Path.Combine(relativeBasePath, asset.LocalPath), 
+                    LocalPath = Path.Combine(relativeBasePath, asset.LocalPath),
                     Destination = (string.IsNullOrEmpty(asset.Destination) ? null! : controller.SearchAbsolutePath(asset.Destination!.Value))
                 });
             return array;
@@ -159,27 +162,27 @@ public static class ModManifestUtils
         public void SaveMetadataToDisk(GameEnvironmentController? controller, ILogger? logger = null)
         {
             logger?.Information("Writing .metadata file to disk...");
-    
+
             // Ensure Path is set
             if (string.IsNullOrEmpty(manifest.Metadata.Path))
             {
                 if (controller == null)
                     throw new InvalidOperationException("Cannot save metadata: Path is null and no controller provided.");
-                
+
                 manifest.Metadata.Path = manifest.GetMetadataFilePath(controller);
             }
-    
+
             var metadataDirectory = Path.GetDirectoryName(manifest.Metadata.Path);
             if (string.IsNullOrEmpty(metadataDirectory))
             {
-                logger?.Error("Failed to get the directory name of the metadata file! Path: '{path}'", 
+                logger?.Error("Failed to get the directory name of the metadata file! Path: '{path}'",
                     manifest.Metadata.Path);
                 return;
             }
             DirectoryUtils.GetOrCreate(metadataDirectory);
             File.WriteAllText(manifest.Metadata.Path!,
                 JsonSerializer.Serialize(manifest.Metadata, ModManifestContext.Default.ModMetadata));
-    
+
             logger?.Information("Saved .metadata to '{path}' successfully!", manifest.Metadata.Path);
         }
         /// <summary>
@@ -192,10 +195,10 @@ public static class ModManifestUtils
         public async Task<bool> LoadMetadataFromDiskAsync(GameEnvironmentController controller, ILogger? logger = null, CancellationToken cancellationToken = default)
         {
             logger?.Information("Loading .metadata file from disk...");
-    
+
             // Get the right path for the .metadata file.
             var metadataPath = manifest.GetMetadataFilePath(controller);
-    
+
             logger?.Debug("Retrieving from path '{path}'...", metadataPath);
             // Look for .metadata file if it is available
             if (!File.Exists(metadataPath))
@@ -203,28 +206,28 @@ public static class ModManifestUtils
                 logger?.Information("The metadata file does not exist!");
                 return false;
             }
-    
+
             // Load the metadata from disk.
             var newMetadata =
                 JsonSerializer.Deserialize<ModMetadata>(
                     await File.ReadAllTextAsync(metadataPath, cancellationToken), ModManifestContext.Default.ModMetadata);
-    
+
             // If valid, continue.
             if (newMetadata == null)
             {
                 logger?.Information("Failed to load the metadata! Nullable instance found.");
                 return false;
             }
-    
+
             // Set up the metadata for the manifest.
             manifest.Metadata = newMetadata;
             newMetadata.Path = metadataPath;
             newMetadata.Thumbnail = newMetadata.DetermineImageThroughCheck();
             logger?.Information("Successfully loaded the metadata file!");
-    
+
             return true;
         }
-        
+
         /// <summary>
         /// Loads from disk the <see cref="ModMetadata"/> instance stored in disk, based on the <paramref name="manifest"/> data.
         /// </summary>
@@ -234,10 +237,10 @@ public static class ModManifestUtils
         public bool LoadMetadataFromDisk(GameEnvironmentController controller, ILogger? logger = null)
         {
             logger?.Information("Loading .metadata file from disk...");
-            
+
             // Get the right path for the .metadata file.
             var metadataPath = manifest.GetMetadataFilePath(controller);
-            
+
             logger?.Debug("Retrieving from path '{path}'...", metadataPath);
             // Look for .metadata file if it is available
             if (!File.Exists(metadataPath))
@@ -245,25 +248,25 @@ public static class ModManifestUtils
                 logger?.Information("The metadata file does not exist!");
                 return false;
             }
-            
+
             // Load the metadata from disk.
             var newMetadata =
                 JsonSerializer.Deserialize<ModMetadata>(
                     File.ReadAllText(metadataPath), ModManifestContext.Default.ModMetadata);
-            
+
             // If valid, continue.
             if (newMetadata == null)
             {
                 logger?.Information("Failed to load the metadata! Nullable instance found.");
                 return false;
             }
-            
+
             // Set up the metadata for the manifest.
             manifest.Metadata = newMetadata;
             newMetadata.Path = metadataPath;
             newMetadata.Thumbnail = newMetadata.DetermineImageThroughCheck();
             logger?.Information("Successfully loaded the metadata file!");
-            
+
             return true;
 
         }

@@ -28,24 +28,24 @@ public static class HyperLinks
 public static class Constants
 {
     // ==================== APPLICATION PATHS ====================
-    
+
     // The path to this GMP instance
     public static readonly string ApplicationLocation = AppContext.BaseDirectory;
-    
+
     // Baldi's Basics Plus Steam installation path (platform-specific)
-    public static readonly string BaldiPlusFolderSteamPath = 
+    public static readonly string BaldiPlusFolderSteamPath =
         OperatingSystem.IsWindows() ? Path.Combine(Path.GetPathRoot(Environment.SystemDirectory) ?? "C:",
             "Program Files (86x)", "Steam", "steamapps",
             "common", "Baldi's Basics Plus") :
         OperatingSystem.IsMacOS() ? Path.Combine(Path.GetPathRoot(Environment.SystemDirectory) ?? "~", "Library",
             "Application Support", "Steam",
             "steamapps", "common", "Baldi's Basics Plus") :
-        OperatingSystem.IsLinux() ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), 
+        OperatingSystem.IsLinux() ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
             ".steam", "steam", "steamapps", "common", "Baldi's Basics Plus") :
         string.Empty;
 
     // ==================== FOLDER & FILE NAMES ====================
-    
+
     // Root and special folders
     public const string App_RootFolder = ".gmp";
     public const string App_SpecialFolderForMods_Name = ".gmp";
@@ -53,7 +53,8 @@ public static class Constants
     public const string App_ProfilesFolder = "profiles";
     public const string App_TemporaryFolder = "temp";
     public const string App_IndexFile = "index";
-    
+    public static readonly string[] App_AllowedThumbnailExtensions = [".png", ".jpg", ".jpeg", ".bmp"];
+
     // File names and extensions
     public const string ProfileMetadataFileName = ".metadata";
     public const string ExportedProfileExtension = ".gmpProfile";
@@ -63,7 +64,7 @@ public static class Constants
     public const string ModSupportForGameVersionPreviewFilePrefixName = "supVer_";
     public const string BepInExFolderName = "BepInEx";
     public const string PluginDisabledExtension = "disabled";
-    
+
     // BepInEx subdirectories
     public const string ConfigFolder = "config";
     public const string PatchersFolder = "patchers";
@@ -71,12 +72,12 @@ public static class Constants
     public const string PatchersIndexFolder = ".index";
 
     // ==================== UI DIALOGS ====================
-    
+
     // Dialog titles
     public const string FailDialog = "Something went wrong...";
     public const string SuccessDialog = "Success!";
     public const string WarningDialog = "Just so you know...";
-    
+
     // File picker filters
     public static readonly FilePickerFileType ExportedProfileFilter = new($"Exported Profile (*{ExportedProfileExtension})")
     {
@@ -84,9 +85,9 @@ public static class Constants
     };
 
     // ==================== TROUBLESHOOTING ====================
-    
+
     // Common issues solutions for each platform
-    public static readonly string? CommonIssuesSolution = 
+    public static readonly string? CommonIssuesSolution =
         OperatingSystem.IsWindows() ? SolutionCommonIssuesWindows :
         OperatingSystem.IsMacOS() ? SolutionCommonIssuesMacOS :
         OperatingSystem.IsLinux() ? SolutionCommonIssuesLinux :
