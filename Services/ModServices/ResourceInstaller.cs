@@ -1,4 +1,3 @@
-using FileTypeChecker.Extensions;
 using GottaManagePlus.Models;
 using GottaManagePlus.Models.ModManagement;
 using GottaManagePlus.Models.System;
@@ -72,18 +71,13 @@ public sealed class ResourceInstaller(ILogger logger, GameEnvironmentController 
             string? thumbnailSource = null;
             var gmpRootPath = Path.Combine(modRootFullPath, Constants.App_SpecialFolderForMods_Name);
 
-            // Access the mod root and the internal .gmp folder to find a thumbnail image
-            foreach (string candidatePath in
-                Directory.EnumerateFiles(modRootFullPath, "thumbnail.*", SearchOption.TopDirectoryOnly)
-                .Concat(Directory.EnumerateFiles(gmpRootPath, "thumbnail.*", SearchOption.TopDirectoryOnly)))
-            {
-                using var stream = File.OpenRead(candidatePath);
 
-                if (stream.IsImage())
-                {
-                    thumbnailSource = candidatePath;
-                    break;
-                }
+            foreach (var candidateName in Constants.App_AllowedThumbnailExtensions)
+            {
+                var inGmp = Path.Combine(gmpRootPath, candidateName);
+                var inRoot = Path.Combine(modRootFullPath, candidateName);
+                if (File.Exists(inGmp)) { thumbnailSource = inGmp; break; }
+                if (File.Exists(inRoot)) { thumbnailSource = inRoot; break; }
             }
 
             foreach (var (assetType, resource) in resources)
@@ -251,7 +245,7 @@ public sealed class ResourceInstaller(ILogger logger, GameEnvironmentController 
                 }
             }
 
-            // Restore backed up items in reverse order to maintain original structure.
+            // Restore backed up items
             foreach (var (originalPath, backupPath, isDirectory) in backedUpItems)
             {
                 try
@@ -289,9 +283,6 @@ public sealed class ResourceInstaller(ILogger logger, GameEnvironmentController 
         }
     }
 
-    /// <summary>
-    /// Backs up a file or directory if it exists.
-    /// </summary>
     private void BackupFileIfExists(string destinationPath, string backupRoot,
         List<(string OriginalPath, string BackupPath, bool IsDirectory)> backedUpItems)
     {
