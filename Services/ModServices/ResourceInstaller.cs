@@ -1,3 +1,4 @@
+using FileTypeChecker.Extensions;
 using GottaManagePlus.Models;
 using GottaManagePlus.Models.ModManagement;
 using GottaManagePlus.Models.System;
@@ -66,15 +67,23 @@ public sealed class ResourceInstaller(ILogger logger, GameEnvironmentController 
 
             manifest.Metadata.Path = null;
             manifest.Metadata.Thumbnail = null;
+
+            // Thumbnail detection
             string? thumbnailSource = null;
             var gmpRootPath = Path.Combine(modRootFullPath, Constants.App_SpecialFolderForMods_Name);
 
-            foreach (var candidateName in new[] { "thumbnail.png", "thumbnail.bmp", "thumbnail.jpg", "thumbnail.jpeg" })
+            // Access the mod root and the internal .gmp folder to find a thumbnail image
+            foreach (string candidatePath in
+                Directory.EnumerateFiles(modRootFullPath, "thumbnail.*", SearchOption.TopDirectoryOnly)
+                .Concat(Directory.EnumerateFiles(gmpRootPath, "thumbnail.*", SearchOption.TopDirectoryOnly)))
             {
-                var inGmp = Path.Combine(gmpRootPath, candidateName);
-                var inRoot = Path.Combine(modRootFullPath, candidateName);
-                if (File.Exists(inGmp)) { thumbnailSource = inGmp; break; }
-                if (File.Exists(inRoot)) { thumbnailSource = inRoot; break; }
+                using var stream = File.OpenRead(candidatePath);
+
+                if (stream.IsImage())
+                {
+                    thumbnailSource = candidatePath;
+                    break;
+                }
             }
 
             foreach (var (assetType, resource) in resources)
@@ -83,81 +92,81 @@ public sealed class ResourceInstaller(ILogger logger, GameEnvironmentController 
                 {
                     // Try to move directory asset to the right destination.
                     case ModManifestUtils.AssetType.Asset:
-                    {
-                        if (!Directory.Exists(resource.LocalPath) || string.IsNullOrEmpty(resource.Destination))
                         {
-                            var message = !Path.EndsInDirectorySeparator(resource.LocalPath)
-                                ? $"Skipped asset '{resource}' due to localPath being a file, not a directory."
-                                : $"Skipped asset '{resource}' for lacking path or destination.";
-                            _logger.Warning("{msg}", message);
-                            throw new InvalidOperationException("Asset does not contain a proper path. Check logs.");
+                            if (!Directory.Exists(resource.LocalPath) || string.IsNullOrEmpty(resource.Destination))
+                            {
+                                var message = !Path.EndsInDirectorySeparator(resource.LocalPath)
+                                    ? $"Skipped asset '{resource}' due to localPath being a file, not a directory."
+                                    : $"Skipped asset '{resource}' for lacking path or destination.";
+                                _logger.Warning("{msg}", message);
+                                throw new InvalidOperationException("Asset does not contain a proper path. Check logs.");
+                            }
+
+                            Directory.CreateDirectory(resource.Destination);
+
+                            var movedAssetPath = resource.MovedAsset;
+                            var targetAbsolute = _gameEnvironmentController.SearchAbsolutePath(movedAssetPath);
+
+                            if (Directory.Exists(targetAbsolute))
+                            {
+                                var targetBackup = Path.Combine(backupRoot, $"asset_{backedUpItems.Count:D3}");
+                                new DirectoryInfo(targetAbsolute).MoveTo(targetBackup);
+                                backedUpItems.Add((targetAbsolute, targetBackup, true));
+                            }
+                            else if (File.Exists(targetAbsolute))
+                            {
+                                var targetBackup = Path.Combine(backupRoot, $"asset_{backedUpItems.Count:D3}");
+                                File.Move(targetAbsolute, targetBackup);
+                                backedUpItems.Add((targetAbsolute, targetBackup, false));
+                            }
+
+                            // Then move the asset.
+                            _logger.Information("Moved {localPath} to {newDir}", resource.LocalPath, movedAssetPath);
+                            new DirectoryInfo(resource.LocalPath).AtomicallyMoveTo(targetAbsolute);
+                            createdItems.Add((targetAbsolute, true));
+                            break;
                         }
-
-                        Directory.CreateDirectory(resource.Destination);
-
-                        var movedAssetPath = resource.MovedAsset;
-                        var targetAbsolute = _gameEnvironmentController.SearchAbsolutePath(movedAssetPath);
-
-                        if (Directory.Exists(targetAbsolute))
-                        {
-                            var targetBackup = Path.Combine(backupRoot, $"asset_{backedUpItems.Count:D3}");
-                            new DirectoryInfo(targetAbsolute).MoveTo(targetBackup);
-                            backedUpItems.Add((targetAbsolute, targetBackup, true));
-                        }
-                        else if (File.Exists(targetAbsolute))
-                        {
-                            var targetBackup = Path.Combine(backupRoot, $"asset_{backedUpItems.Count:D3}");
-                            File.Move(targetAbsolute, targetBackup);
-                            backedUpItems.Add((targetAbsolute, targetBackup, false));
-                        }
-
-                        // Then move the asset.
-                        _logger.Information("Moved {localPath} to {newDir}", resource.LocalPath, movedAssetPath);
-                        new DirectoryInfo(resource.LocalPath).AtomicallyMoveTo(targetAbsolute);
-                        createdItems.Add((targetAbsolute, true));
-                        break;
-                    }
 
                     // Move the plugin to the new directory.
                     case ModManifestUtils.AssetType.Plugin:
-                    {
-                        if (!File.Exists(resource.LocalPath)) break;
+                        {
+                            if (!File.Exists(resource.LocalPath)) break;
 
-                        var relativePath = Path.GetRelativePath(modRootFullPath, resource.LocalPath);
-                        var pluginDestinationPath = Path.Combine(pluginDir, relativePath);
-                        var pluginDestinationDirectory = Path.GetDirectoryName(pluginDestinationPath);
-                        if (!string.IsNullOrEmpty(pluginDestinationDirectory))
-                            Directory.CreateDirectory(pluginDestinationDirectory);
+                            var relativePath = Path.GetRelativePath(modRootFullPath, resource.LocalPath);
+                            var pluginDestinationPath = Path.Combine(pluginDir, relativePath);
+                            var pluginDestinationDirectory = Path.GetDirectoryName(pluginDestinationPath);
+                            if (!string.IsNullOrEmpty(pluginDestinationDirectory))
+                                Directory.CreateDirectory(pluginDestinationDirectory);
 
-                        BackupFileIfExists(pluginDestinationPath, backupRoot, backedUpItems);
-                        _logger.Information("Moved {localPath} to {newDir}", resource.LocalPath, pluginDestinationPath);
-                        File.Move(resource.LocalPath, pluginDestinationPath, true);
-                        createdItems.Add((pluginDestinationPath, false));
-                        break;
-                    }
+                            BackupFileIfExists(pluginDestinationPath, backupRoot, backedUpItems);
+                            _logger.Information("Moved {localPath} to {newDir}", resource.LocalPath, pluginDestinationPath);
+                            File.Move(resource.LocalPath, pluginDestinationPath, true);
+                            createdItems.Add((pluginDestinationPath, false));
+                            break;
+                        }
 
                     // Move the patcher to the right directory.
                     case ModManifestUtils.AssetType.Patcher:
-                    {
-                        if (!File.Exists(resource.LocalPath)) break;
+                        {
+                            if (!File.Exists(resource.LocalPath)) break;
 
-                        var manifestRelativePath = Path.GetRelativePath(modRootFullPath, resource.LocalPath);
-                        var patcherRelativePath = PatcherIndexManager.GetPatcherInstallRelativePath(manifestRelativePath);
-                        var patcherDestinationPath = Path.Combine(patcherDir,
-                            patcherRelativePath.Replace('/', Path.DirectorySeparatorChar));
-                        var patcherDestinationDirectory = Path.GetDirectoryName(patcherDestinationPath);
-                        if (!string.IsNullOrEmpty(patcherDestinationDirectory))
-                            Directory.CreateDirectory(patcherDestinationDirectory);
+                            var manifestRelativePath = Path.GetRelativePath(modRootFullPath, resource.LocalPath);
+                            var patcherRelativePath = PatcherIndexManager.GetPatcherInstallRelativePath(manifestRelativePath);
+                            var patcherDestinationPath = Path.Combine(patcherDir,
+                                patcherRelativePath.Replace('/', Path.DirectorySeparatorChar));
+                            var patcherDestinationDirectory = Path.GetDirectoryName(patcherDestinationPath);
+                            if (!string.IsNullOrEmpty(patcherDestinationDirectory))
+                                Directory.CreateDirectory(patcherDestinationDirectory);
 
-                        BackupFileIfExists(patcherDestinationPath, backupRoot, backedUpItems);
-                        _logger.Information("Moved {localPath} to {newDir}", resource.LocalPath, patcherDestinationPath);
-                        File.Move(resource.LocalPath, patcherDestinationPath, true);
-                        createdItems.Add((patcherDestinationPath, false));
+                            BackupFileIfExists(patcherDestinationPath, backupRoot, backedUpItems);
+                            _logger.Information("Moved {localPath} to {newDir}", resource.LocalPath, patcherDestinationPath);
+                            File.Move(resource.LocalPath, patcherDestinationPath, true);
+                            createdItems.Add((patcherDestinationPath, false));
 
-                        _patcherIndexManager.RegisterPatcher(manifest, patcherRelativePath);
-                        registeredPatchers.Add(patcherRelativePath);
-                        break;
-                    }
+                            _patcherIndexManager.RegisterPatcher(manifest, patcherRelativePath);
+                            registeredPatchers.Add(patcherRelativePath);
+                            break;
+                        }
 
                     default:
                         throw new InvalidOperationException("Invalid AssetType value.");
@@ -242,6 +251,7 @@ public sealed class ResourceInstaller(ILogger logger, GameEnvironmentController 
                 }
             }
 
+            // Restore backed up items in reverse order to maintain original structure.
             foreach (var (originalPath, backupPath, isDirectory) in backedUpItems)
             {
                 try
@@ -279,6 +289,9 @@ public sealed class ResourceInstaller(ILogger logger, GameEnvironmentController 
         }
     }
 
+    /// <summary>
+    /// Backs up a file or directory if it exists.
+    /// </summary>
     private void BackupFileIfExists(string destinationPath, string backupRoot,
         List<(string OriginalPath, string BackupPath, bool IsDirectory)> backedUpItems)
     {
