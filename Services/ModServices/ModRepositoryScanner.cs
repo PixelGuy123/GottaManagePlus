@@ -93,6 +93,7 @@ public sealed class ModRepositoryScanner(
         }
     }
 
+    // Synchronizes the ModManifest activation state based on the plugins/patches states.
     private void SyncActivationState(ModManifest manifest)
     {
         var hasAnyFile = false;
@@ -100,22 +101,26 @@ public sealed class ModRepositoryScanner(
 
         try
         {
+            // Check plugin states
             var pluginDir = manifest.GetPluginDirectoryFromManifest(_controller);
             foreach (var plugin in manifest.Plugins)
             {
                 var relative = plugin.ToString().Replace('\\', '/').TrimStart('/');
                 var full = Path.Combine(pluginDir, relative.Replace('/', Path.DirectorySeparatorChar));
                 var disabled = Path.ChangeExtension(full, Constants.PluginDisabledExtension);
+
                 if (File.Exists(full)) { hasAnyFile = true; hasActive = true; }
                 else if (File.Exists(disabled)) { hasAnyFile = true; }
             }
 
+            // Check patcher states
             var patcherDir = _controller.SearchAbsolutePath(Constants.BepInExFolderName, Constants.PatchersFolder);
             foreach (var patcher in manifest.Patchers)
             {
                 var relative = PatcherIndexManager.GetPatcherInstallRelativePath(patcher.ToString());
                 var full = Path.Combine(patcherDir, relative.Replace('/', Path.DirectorySeparatorChar));
                 var disabled = Path.ChangeExtension(full, Constants.PluginDisabledExtension);
+                
                 if (File.Exists(full)) { hasAnyFile = true; hasActive = true; }
                 else if (File.Exists(disabled)) { hasAnyFile = true; }
             }
