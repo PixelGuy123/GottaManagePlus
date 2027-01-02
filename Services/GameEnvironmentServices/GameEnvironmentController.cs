@@ -13,7 +13,8 @@ public sealed class GameEnvironmentController(
     IEnumerable<IGameEnvironmentFactory> factories,
     IGameEnvironmentSnapshotWriter gameEnvironmentSnapshotWriter,
     IGameEnvironmentSnapshotReader gameEnvironmentSnapshotReader,
-    IGameEnvironmentSnapshotComparer gameEnvironmentSnapshotComparer
+    IGameEnvironmentSnapshotComparer gameEnvironmentSnapshotComparer,
+    IModLoaderInstallation modLoaderInstallation
     )
 {
     // ----- Private -----
@@ -21,6 +22,7 @@ public sealed class GameEnvironmentController(
     private readonly IGameEnvironmentSnapshotWriter _gameEnvironmentSnapshotWriter = gameEnvironmentSnapshotWriter;
     private readonly IGameEnvironmentSnapshotReader _gameEnvironmentSnapshotReader = gameEnvironmentSnapshotReader;
     private readonly IGameEnvironmentSnapshotComparer _gameEnvironmentSnapshotComparer = gameEnvironmentSnapshotComparer;
+    private readonly IModLoaderInstallation _modLoaderInstallation = modLoaderInstallation;
 
     // ----- Public -----
     /// <summary>
@@ -47,6 +49,11 @@ public sealed class GameEnvironmentController(
     /// The currently active snapshot of the environment.
     /// </summary>
     public EnvironmentSnapshot? CurrentSnapshot { get; private set; }
+
+    /// <summary>
+    /// Whether the mod loader is installed in the current environment.
+    /// </summary>
+    public bool IsModLoaderInstalled => _modLoaderInstallation.IsInstalled(CurrentEnvironment);
 
     /// <summary>
     /// Sets a new environment to the controller based on the available factories.

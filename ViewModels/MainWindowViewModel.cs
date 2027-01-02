@@ -6,6 +6,7 @@ using GottaManagePlus.Interfaces;
 using GottaManagePlus.Services;
 using System.Collections.ObjectModel;
 using Avalonia.Threading;
+using GottaManagePlus.Interfaces.GameEnvironment;
 using GottaManagePlus.Interfaces.ProfileManagement;
 using GottaManagePlus.Models;
 using GottaManagePlus.Models.GameEnvironments;
@@ -32,6 +33,8 @@ public partial class MainWindowViewModel : ViewModelBase, IDialogProvider
     private readonly FilePicker _filePicker = null!;
     private readonly DirectoryLauncher _directoryLauncher = null!;
     private readonly ProfileRepository _profileRepository = null!;
+    private readonly IBepInExInstaller _bepInExInstaller = null!;
+    private readonly IGameLaunchService _gameLaunchService = null!;
 
 
     // Observable Properties
@@ -89,6 +92,9 @@ public partial class MainWindowViewModel : ViewModelBase, IDialogProvider
     [RelayCommand]
     public async Task SwitchToProfileUi(ProfileMetadata profile) => await SwitchProfileUiAsync(profile);
 
+    [RelayCommand]
+    public async Task PlayGame() => await PlayGameAsync();
+
     // For Designer only
     public MainWindowViewModel()
     {
@@ -115,7 +121,9 @@ public partial class MainWindowViewModel : ViewModelBase, IDialogProvider
         IProfileCreator profileCreator,
         IProfileCloner profileCloner,
         FilePicker filePicker,
-        DirectoryLauncher directoryLauncher)
+        DirectoryLauncher directoryLauncher,
+        IBepInExInstaller bepInExInstaller,
+        IGameLaunchService gameLaunchService)
     {
         _pageFactory = pageFactory;
         _dialogService = dialogService;
@@ -130,6 +138,8 @@ public partial class MainWindowViewModel : ViewModelBase, IDialogProvider
         _filePicker = filePicker;
         _directoryLauncher = directoryLauncher;
         _profileRepository = profileRepository;
+        _bepInExInstaller = bepInExInstaller;
+        _gameLaunchService = gameLaunchService;
 
         // Cache on start
         _dialogService.GetDialog<AppInfoDialogViewModel>();
@@ -228,6 +238,36 @@ public partial class MainWindowViewModel : ViewModelBase, IDialogProvider
     {
         if (CurrentPage is not TVm)
             CurrentPage = _pageFactory!.GetPageViewModel<TVm>();
+    }
+
+    private async Task PlayGameAsync()
+    {
+        var environment = _gameEnvironmentController.CurrentEnvironment;
+        if (environment == null || !ExecutablePathSet)
+        {
+            await _dialogService.NotifyUser(Constants.WarningDialog,
+                "The Baldi's Basics Plus folder is not set. Select the game's executable in Settings before playing.");
+            return;
+        }
+
+        if (!_gameEnvironmentController.IsModLoaderInstalled)
+        {
+            var installed = await _dialogService.GenerateBooleanLoadingProcess(
+                $"Failed to install BepInEx automatically.\nCheck your internet connection and try again.\nIf this issue persists, try:\n{Constants.CommonIssuesSolution}",
+                null,
+                "Installing BepInEx", "Preparing BepInEx installation...",
+                (Delegate)_bepInExInstaller.InstallAsync,
+                environment);
+
+            if (!installed) return;
+        }
+
+        var launchResult = _gameLaunchService.Launch(environment);
+        if (launchResult.IsFailure)
+        {
+            await _dialogService.NotifyUser(Constants.FailDialog,
+                $"Failed to launch Baldi's Basics Plus!\n{launchResult.Error}");
+        }
     }
 
     /// <summary>

@@ -43,6 +43,7 @@ public partial class App
         
         // Game Environment Setup
         collection.AddSingleton<IGameEnvironmentFactory, PlusEnvironmentFactory>();
+        collection.AddSingleton<IModLoaderInstallation, ModLoaderInstallation>();
         collection.AddSingleton<GameEnvironmentController>();
         
         // IO Services that need TopLevel Access
@@ -53,6 +54,9 @@ public partial class App
         
         // Application Service
         collection.AddSingleton<ApplicationManager>();
+
+        collection.AddSingleton<IBepInExInstaller, BepInExInstaller>();
+        collection.AddSingleton<IGameLaunchService, GameLaunchService>();
         
         // Logging Setup
         Log.Logger = new LoggerConfiguration()
@@ -85,6 +89,12 @@ public partial class App
         });
         
         collection.AddScoped<GamebananaApiService>();
+
+        collection.AddHttpClient(BepInExInstaller.ClientName, client =>
+        {
+            client.DefaultRequestHeaders.UserAgent.ParseAdd("GottaManagePlus/1.0");
+            client.Timeout = TimeSpan.FromMinutes(10);
+        });
         
         // Game Environment Management
         collection.AddScoped<IGameEnvironmentSnapshotWriter, GameEnvironmentSnapshotWriter>();
