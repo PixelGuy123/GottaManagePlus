@@ -10,7 +10,7 @@ public static class PathUtils
     public static string TurnFileNameLegal(string fileNameForCleanUp)
     {
         var invalid = Path.GetInvalidFileNameChars();
-        var chars = value.Select(c => c == '/' || c == '\\' || invalid.Contains(c) ? '_' : c).ToArray();
+        var chars = fileNameForCleanUp.Select(c => c == '/' || c == '\\' || invalid.Contains(c) ? '_' : c).ToArray();
         return new string(chars);
     }
 }
