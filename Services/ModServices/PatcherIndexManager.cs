@@ -53,13 +53,6 @@ public sealed class PatcherIndexManager(ILogger logger, GameEnvironmentControlle
         return NormalizePatcherPath(normalized);
     }
 
-    private static string ToFileSafe(string value)
-    {
-        var invalid = Path.GetInvalidFileNameChars();
-        var chars = value.Select(c => c == '/' || c == '\\' || invalid.Contains(c) ? '_' : c).ToArray();
-        return new string(chars);
-    }
-
     /// <summary>
     /// Generates a unique index file name for a patcher based on the manifest.
     /// </summary>
@@ -69,7 +62,7 @@ public sealed class PatcherIndexManager(ILogger logger, GameEnvironmentControlle
     public string GetIndexFileName(ModManifest manifest, string patcherRelativePath)
     {
         var safeManifestName = PathUtils.TurnFileNameLegal(manifest.ToString());
-        var safePatcherName = ToFileSafe(NormalizePatcherPath(patcherRelativePath));
+        var safePatcherName = PathUtils.TurnFileNameLegal(NormalizePatcherPath(patcherRelativePath));
         return $"{safeManifestName}_{safePatcherName}.txt";
     }
 
@@ -141,7 +134,7 @@ public sealed class PatcherIndexManager(ILogger logger, GameEnvironmentControlle
             return 0;
 
         var normalized = GetPatcherInstallRelativePath(patcherRelativePath);
-        var legacySuffix = $"_{ToFileSafe(normalized)}.txt";
+        var legacySuffix = $"_{PathUtils.TurnFileNameLegal(normalized)}.txt";
         var totalCount = 0;
 
         foreach (var indexFile in Directory.EnumerateFiles(indexFolder, "*.txt"))
